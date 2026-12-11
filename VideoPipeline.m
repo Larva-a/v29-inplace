@@ -165,6 +165,8 @@ static SDPInfo *parseSDP(NSString *sdp) {
 
     NSMutableData *_frameData;     // length-prefixed NALUs for current access unit
     NSMutableData *_nalBuf;        // current NAL unit reassembly (raw bytes, no prefix)
+    uint32_t _curRTPTS;            // RTP timestamp of the access unit being built
+    BOOL _haveRTPTS;
 
     CVImageBufferRef _latestImage; // retained
     uint64_t _imageGeneration;      // bumped on every NEW decoded frame
@@ -454,8 +456,11 @@ static void *RTSPThreadEntry(void *arg) {
         if (_imageGeneration != lastGen) {
             lastGen = _imageGeneration;
             lastGenRtpCount = rtpCount;
-        } else if (rtpCount - lastGenRtpCount > 3000) {
-            V28Log("RTP watchdog: no decoded frame for %lu packets, reset session\n",
+        } else if (rtpCount - lastGenRtpCount > 12000) {
+            // With synchronous decode the session cannot wedge; a long gap just
+            // means a run of bad source frames. Reconnect to resync the stream,
+            // but require a much longer gap (was 3000) to avoid needless resets.
+            V28Log("RTP watchdog: no decoded frame for %lu packets, reconnect\n",
                    (unsigned long)(rtpCount - lastGenRtpCount));
             break;
         }
@@ -483,6 +488,22 @@ static void *RTSPThreadEntry(void *arg) {
 - (void)handleRTPPacket:(unsigned char *)pkt length:(int)len {
     if (len < 12) return;
     int marker = (pkt[1] >> 7) & 0x01;
+    uint32_t ts = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) |
+                  ((uint32_t)pkt[6] << 8) | (uint32_t)pkt[7];
+
+    // Frame boundary via RTP timestamp: all packets of one access unit share
+    // the same timestamp; when it changes, the previous frame is complete.
+    // This is more reliable than the marker bit (MediaMTX sometimes omits it),
+    // and fixes multiple frames being glued into one oversized AU.
+    if (_haveRTPTS && ts != _curRTPTS) {
+        if (_nalBuf.length > 0) { // flush a dangling FU-A before boundary
+            [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
+            [_nalBuf setLength:0];
+        }
+        if (_frameData.length > 0) [self decodeAccessUnit];
+    }
+    _curRTPTS = ts;
+    _haveRTPTS = YES;
 
     // RTP header length + CSRC + extension
     int csrcCount = pkt[0] & 0x0f;
@@ -576,7 +597,12 @@ static void *RTSPThreadEntry(void *arg) {
         return;
     }
 
-    VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+    // Synchronous decode: with async decode, a run of -12909 bad frames piles
+    // up in VT's internal queue and wedges the session (it stops emitting
+    // callbacks forever). Decoding synchronously makes bad frames return
+    // immediately instead of poisoning the queue, so the session stays alive.
+    // 720x1280 @24fps hardware decode is fast enough to do inline.
+    VTDecodeFrameFlags flags = 0;
     st = VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, flags, NULL, NULL);
     CFRelease(sampleBuf);
     [_frameData setLength:0];
