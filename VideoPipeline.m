@@ -247,9 +247,17 @@ static void VTOutputCallback(void *refCon,
 }
 
 static void *RTSPThreadEntry(void *arg) {
-    @autoreleasepool {
-        VideoPipeline *self = (__bridge VideoPipeline *)arg;
-        [self rtspMain];
+    VideoPipeline *self = (__bridge VideoPipeline *)arg;
+    int attempt = 0;
+    while (1) {
+        @autoreleasepool {
+            V28Log("RTSP session attempt=%d\n", ++attempt);
+            [self rtspMain];
+        }
+        // Socket closed / timeout / stream end: reconnect after a short backoff.
+        // Keep _latestImage as-is so the camera keeps showing the last frame
+        // instead of going black while we reconnect.
+        usleep(1000000); // 1s
     }
     return NULL;
 }
