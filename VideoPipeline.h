@@ -25,6 +25,8 @@
 
 // Tear down the VT decoder so it is rebuilt fresh on the next RTSP connect.
 - (void)resetDecoderSession;
+// Rebuild the decoder immediately from the existing format description.
+- (BOOL)rebuildSessionInPlace;
 
 // Diagnostics
 - (int)decodedFrameCount;
