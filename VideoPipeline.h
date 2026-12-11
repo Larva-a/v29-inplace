@@ -23,6 +23,9 @@
 // see their original buffer with all attachments intact. Returns YES on success.
 - (BOOL)copyLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dst;
 
+// Tear down the VT decoder so it is rebuilt fresh on the next RTSP connect.
+- (void)resetDecoderSession;
+
 // Diagnostics
 - (int)decodedFrameCount;
 - (int)rtspState;   // 0 idle, 1 connecting, 2 playing, 3 error
