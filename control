@@ -1,0 +1,8 @@
+Package: com.vcamstable.v28video
+Name: v28video
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: Independent RTSP video replacement for Aweme 39.9.0 / iOS 14.1
+Maintainer: local
+Author: local
+Section: Development
