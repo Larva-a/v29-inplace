@@ -1,0 +1,85 @@
+name: Build v29inplace Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl git make perl libtinfo6
+
+      - name: Install Theos
+        shell: bash
+        run: |
+          set -euo pipefail
+          CI=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          test -x "$HOME/theos/toolchain/linux/iphone/bin/clang"
+
+      - name: Install iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/theos/sdks"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/theos/sdks-src"
+          cd "$HOME/theos/sdks-src"
+          git sparse-checkout set iPhoneOS14.5.sdk
+          cp -R "$HOME/theos/sdks-src/iPhoneOS14.5.sdk" "$HOME/theos/sdks/"
+          test -d "$HOME/theos/sdks/iPhoneOS14.5.sdk"
+
+      - name: Build dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          make clean || true
+          make -j2
+
+      - name: Collect dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          DYLIB="$(find .theos -type f -name 'v29inplace.dylib' -print -quit)"
+          if [ -z "$DYLIB" ]; then
+            echo "v29inplace.dylib not found"
+            find .theos -maxdepth 6 -type f -print || true
+            exit 1
+          fi
+          cp "$DYLIB" v29inplace.dylib
+          ls -l v29inplace.dylib
+          file v29inplace.dylib || true
+
+      - name: Publish base64 output branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 -w0 v29inplace.dylib > v29inplace.dylib.b64
+          git config user.name "workbuddy-bot"
+          git config user.email "workbuddy-bot@users.noreply.github.com"
+          git fetch origin build-output || true
+          git checkout -B build-output
+          git add -f v29inplace.dylib.b64
+          if git diff --cached --quiet; then
+            echo "no b64 changes"
+          else
+            git commit -m "Publish built v29inplace.dylib"
+          fi
+          git push --force origin build-output
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: v29inplace-dylib-linux
+          path: v29inplace.dylib
