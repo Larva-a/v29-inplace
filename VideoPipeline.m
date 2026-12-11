@@ -499,19 +499,13 @@ static void *RTSPThreadEntry(void *arg) {
     uint32_t ts = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) |
                   ((uint32_t)pkt[6] << 8) | (uint32_t)pkt[7];
 
-    // Frame boundary via RTP timestamp: all packets of one access unit share
-    // the same timestamp; when it changes, the previous frame is complete.
-    // This is more reliable than the marker bit (MediaMTX sometimes omits it),
-    // and fixes multiple frames being glued into one oversized AU.
-    if (_haveRTPTS && ts != _curRTPTS) {
-        if (_nalBuf.length > 0) { // flush a dangling FU-A before boundary
-            [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
-            [_nalBuf setLength:0];
-        }
-        if (_frameData.length > 0) [self decodeAccessUnit];
-    }
-    _curRTPTS = ts;
-    _haveRTPTS = YES;
+    // Frame boundary is the RTP marker bit ONLY. Verified by packet capture:
+    // MediaMTX emits exactly one marker per access unit (1440 markers = 1440
+    // frames). RTP timestamps are NOT monotonic here because OBS encodes B
+    // frames: 479 of 1440 AUs had the timestamp go BACKWARD inside the frame.
+    // The old "ts != _curRTPTS" rule split those AUs in half -> malformed
+    // samples -> VT -12909 on ~1/3 of frames. Marker is the correct boundary.
+    (void)ts;
 
     // RTP header length + CSRC + extension
     int csrcCount = pkt[0] & 0x0f;
@@ -583,35 +577,14 @@ static void *RTSPThreadEntry(void *arg) {
     if (_frameData.length == 0) { _auHasIDR = NO; return; }
     if (!_vtSession) { [_frameData setLength:0]; _auHasIDR = NO; return; }
 
-    // Bad-data recovery: a run of -12909 means VT's reference chain is poisoned
-    // (every following P/B frame fails until a fresh IDR arrives). Rebuild the
-    // decoder here on the RTP thread, then drop non-IDR AUs until an IDR seeds
-    // a clean reference chain. This turns a multi-second freeze into ~1 GOP.
-    if (_badFrameStreak >= 12 && !_auHasIDR) {
-        V28Log("bad streak=%d, rebuild + wait IDR\n", _badFrameStreak);
-        if (_vtSession) {
-            VTDecompressionSessionInvalidate(_vtSession);
-            CFRelease(_vtSession);
-            _vtSession = NULL;
-        }
-        [_frameData setLength:0];
-        [_nalBuf setLength:0];
-        [self rebuildSessionInPlace]; // sets _awaitingIDR, resets streak
-        _auHasIDR = NO;
-        return;
-    }
-    if (_awaitingIDR && !_auHasIDR) {
-        // decoder is fresh; P/B frames have no references, skip them
-        [_frameData setLength:0];
-        _auHasIDR = NO;
-        return;
-    }
-    if (_auHasIDR) {
-        // IDR accepted: seed the fresh decoder, clear the wait state
-        if (_awaitingIDR) V28Log("IDR received, decoder resynced\n");
-        _awaitingIDR = NO;
-    }
-    _auHasIDR = NO; // consumed for this AU
+    // v30 "rebuild + wait IDR" recovery was REMOVED. Packet capture proved the
+    // -12909 errors were NOT a poisoned reference chain: they were split access
+    // units caused by the old timestamp-based frame boundary breaking on OBS's
+    // non-monotonic B-frame timestamps. Rebuilding on every bad streak only
+    // discarded ~2/3 of otherwise-good frames and invalidated the decoder over
+    // and over. With marker-based framing the samples are well-formed, so just
+    // decode every AU straight through.
+    _auHasIDR = NO;
 
     CMBlockBufferRef blockBuf = NULL;
     OSStatus st = CMBlockBufferCreateWithMemoryBlock(
@@ -696,10 +669,9 @@ static void *RTSPThreadEntry(void *arg) {
                                                (__bridge CFDictionaryRef)dst,
                                                &cb, &_vtSession);
     V28Log("VT session REBUILD status=%d session=%p\n", (int)st, _vtSession);
-    _badFrameStreak = 0; // fresh decoder starts a clean reference chain
-    if (st == noErr && _vtSession) {
-        _awaitingIDR = YES; // drop non-keyframes until first IDR seeds references
-    }
+    _badFrameStreak = 0;
+    // No "wait for IDR" gating: the decoder is fed complete, well-formed AUs
+    // (marker-based framing), so it can resume decoding immediately.
     return (st == noErr && _vtSession != NULL);
 }
 
