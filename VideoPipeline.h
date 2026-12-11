@@ -27,6 +27,9 @@
 - (void)resetDecoderSession;
 // Rebuild the decoder immediately from the existing format description.
 - (BOOL)rebuildSessionInPlace;
+// Called from the VT output callback: count consecutive bad-data frames and
+// invalidate a poisoned decoder so the next IDR starts a clean reference chain.
+- (void)noteDecodeResultOK:(BOOL)ok;
 
 // Diagnostics
 - (int)decodedFrameCount;
