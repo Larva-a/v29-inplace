@@ -609,6 +609,16 @@ static void *RTSPThreadEntry(void *arg) {
 
     if (st != noErr) {
         V28Log("VT decode frame status=%d\n", (int)st);
+        // -12903 = session invalid. Rebuild in place so subsequent frames
+        // keep decoding instead of the picture freezing forever.
+        // (Throttle: at most one rebuild per bad submit burst.)
+        if (st == -12903 || st == -12906 || st == -12911) {
+            static uint64_t lastRebuildGen = 0;
+            if (_decodedFrames == 0 || _decodedFrames > lastRebuildGen) {
+                lastRebuildGen = _decodedFrames;
+                [self rebuildSessionInPlace];
+            }
+        }
     } else {
         _decodedFrames++;
         if (_decodedFrames <= 3 || _decodedFrames % 150 == 0) {
@@ -616,6 +626,32 @@ static void *RTSPThreadEntry(void *arg) {
                    _decodedFrames, (unsigned long)sampleSize);
         }
     }
+}
+
+- (BOOL)rebuildSessionInPlace {
+    // Called from inside the RTP thread when DecodeFrame returns -12903
+    // (session became invalid, e.g. iOS reclaimed the decoder under memory
+    // pressure or contention with the other library's decoder). Rebuild a
+    // fresh session from the SPS/PPS format description we already parsed —
+    // no need to drop the RTSP stream.
+    if (_vtSession) {
+        VTDecompressionSessionInvalidate(_vtSession);
+        CFRelease(_vtSession);
+        _vtSession = NULL;
+    }
+    if (!_fmtDesc) return NO;
+    NSDictionary *dst = @{
+        (__bridge id)kCVPixelBufferPixelFormatTypeKey:
+            @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+    };
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = VTOutputCallback;
+    cb.decompressionOutputRefCon = (__bridge void *)self;
+    OSStatus st = VTDecompressionSessionCreate(NULL, _fmtDesc, NULL,
+                                               (__bridge CFDictionaryRef)dst,
+                                               &cb, &_vtSession);
+    V28Log("VT session REBUILD status=%d session=%p\n", (int)st, _vtSession);
+    return (st == noErr && _vtSession != NULL);
 }
 
 - (void)resetDecoderSession {
