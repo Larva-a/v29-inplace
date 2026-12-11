@@ -168,7 +168,13 @@ static SDPInfo *parseSDP(NSString *sdp) {
 
     CVImageBufferRef _latestImage; // retained
     uint64_t _imageGeneration;      // bumped on every NEW decoded frame
-    uint64_t _lastScaledGeneration; // generation last scaled into the camera buffer
+    uint64_t _lastScaledGeneration; // generation last scaled into our cache
+    // Cache of the last OBS frame scaled to camera size. We memcpy this into
+    // EVERY camera frame (each callback is a fresh pixel buffer!) so the real
+    // camera never leaks through, while only doing vImage scale on new frames.
+    uint8_t *_scaledY;  size_t _scaledRowY;
+    uint8_t *_scaledC;  size_t _scaledRowC;
+    size_t _scaledW, _scaledH;
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -615,91 +621,80 @@ static void *RTSPThreadEntry(void *arg) {
 
 - (BOOL)copyLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dst {
     if (!dst) return NO;
+    OSType df = CVPixelBufferGetPixelFormatType(dst);
+    size_t dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
+    BOOL d420 = (df == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                 df == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    if (!d420 || CVPixelBufferGetPlaneCount(dst) < 2) return NO;
 
     [_imageLock lock];
     CVImageBufferRef src = _latestImage;
     uint64_t gen = _imageGeneration;
     if (src) CFRetain(src);
     [_imageLock unlock];
-    if (!src) return NO;
 
-    // Frame de-dup: the camera fires ~30fps but OBS source is ~24fps (and with
-    // decode drops far fewer). If no NEW decoded frame arrived since the last
-    // scale (generation unchanged), skip the expensive vImage rescale entirely.
-    // The camera buffer already holds the previous frame's pixels -> no black,
-    // no flicker. This cuts CPU by ~6x and lets the audio thread breathe.
-    if (gen == _lastScaledGeneration) {
-        static uint64_t s_skip = 0;
-        s_skip++;
-        if (s_skip % 300 == 0) {
-            V28Log("DE-DUP skipped=%llu (reusing last frame, no rescale)\n", s_skip);
+    // Step 1: a NEW decoded frame arrived -> rescale it into our private cache
+    // at the camera's resolution. This is the only expensive vImage operation,
+    // done ~once per OBS frame instead of once per camera callback.
+    if (src && gen != _lastScaledGeneration) {
+        OSType sf = CVPixelBufferGetPixelFormatType(src);
+        size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
+        BOOL s420 = (sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     sf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        if (s420 && CVPixelBufferGetPlaneCount(src) >= 2 && sw > 0 && sh > 0) {
+            // (Re)allocate cache if camera size changed.
+            if (_scaledW != dw || _scaledH != dh || !_scaledY || !_scaledC) {
+                free(_scaledY); free(_scaledC);
+                _scaledRowY = dw;
+                _scaledRowC = (dw/2) * 2; // CbCr interleaved: 2 bytes per 2x2 block column
+                _scaledY = (uint8_t *)malloc(_scaledRowY * dh);
+                _scaledC = (uint8_t *)malloc(_scaledRowC * (dh/2));
+                _scaledW = dw; _scaledH = dh;
+            }
+            CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+            vImage_Buffer sy = { CVPixelBufferGetBaseAddressOfPlane(src, 0),
+                sh, sw, CVPixelBufferGetBytesPerRowOfPlane(src, 0) };
+            vImage_Buffer dy = { _scaledY, dh, dw, _scaledRowY };
+            vImage_Error e1 = vImageScale_Planar8(&sy, &dy, NULL, kvImageNoFlags);
+            vImage_Buffer sc = { CVPixelBufferGetBaseAddressOfPlane(src, 1),
+                sh/2, sw/2, CVPixelBufferGetBytesPerRowOfPlane(src, 1) };
+            vImage_Buffer dc = { _scaledC, dh/2, dw/2, _scaledRowC };
+            vImage_Error e2 = vImageScale_CbCr8(&sc, &dc, NULL, kvImageNoFlags);
+            CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+            if (e1 == kvImageNoError && e2 == kvImageNoError) {
+                _lastScaledGeneration = gen; // cache now holds this frame
+            } else {
+                V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
+            }
         }
-        CFRelease(src);
-        return YES; // "frame present", but no work done
     }
+    if (src) CFRelease(src);
 
-    BOOL ok = NO;
-    OSType sf = CVPixelBufferGetPixelFormatType(src);
-    OSType df = CVPixelBufferGetPixelFormatType(dst);
-    size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
-    size_t dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
-
-    // Both must be 8-bit biplanar YCbCr 4:2:0 (VideoRange or FullRange).
-    BOOL s420 = (sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                 sf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-    BOOL d420 = (df == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                 df == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-
-    if (s420 && d420 && CVPixelBufferGetPlaneCount(src) >= 2 &&
-        CVPixelBufferGetPlaneCount(dst) >= 2) {
-        CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-        CVPixelBufferLockBaseAddress(dst, 0);
-
-        // Luma plane
-        vImage_Buffer sy = {
-            CVPixelBufferGetBaseAddressOfPlane(src, 0),
-            sh, sw, CVPixelBufferGetBytesPerRowOfPlane(src, 0)
-        };
-        vImage_Buffer dy = {
-            CVPixelBufferGetBaseAddressOfPlane(dst, 0),
-            dh, dw, CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
-        };
-        vImage_Error e1 = vImageScale_Planar8(&sy, &dy, NULL, kvImageNoFlags);
-
-        // Chroma plane (interleaved CbCr, half resolution)
-        vImage_Buffer sc = {
-            CVPixelBufferGetBaseAddressOfPlane(src, 1),
-            sh/2, sw/2, CVPixelBufferGetBytesPerRowOfPlane(src, 1)
-        };
-        vImage_Buffer dc = {
-            CVPixelBufferGetBaseAddressOfPlane(dst, 1),
-            dh/2, dw/2, CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
-        };
-        vImage_Error e2 = vImageScale_CbCr8(&sc, &dc, NULL, kvImageNoFlags);
-
-        CVPixelBufferUnlockBaseAddress(dst, 0);
-        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-
-        if (e1 == kvImageNoError && e2 == kvImageNoError) {
-            ok = YES;
-            _lastScaledGeneration = gen; // mark this generation as written
-        } else {
-            V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
-        }
-    } else {
-        V28Log("INPLACE unsupported srcFmt=%d dstFmt=%d planes=%d/%d\n",
-               (int)sf, (int)df,
-               (int)CVPixelBufferGetPlaneCount(src),
-               (int)CVPixelBufferGetPlaneCount(dst));
+    // Step 2: copy the cached (scaled) OBS frame into THIS camera buffer.
+    // CRITICAL: every camera callback is a brand-new pixel buffer, so we must
+    // write EVERY frame — skipping would leak the real camera through and
+    // cause rapid OBS/real-camera flicker. memcpy is cheap (~3MB/frame).
+    if (!_scaledY || !_scaledC || _scaledW != dw || _scaledH != dh) return NO;
+    CVPixelBufferLockBaseAddress(dst, 0);
+    uint8_t *dyBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+    size_t dyRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+    for (size_t r = 0; r < dh; r++) {
+        memcpy(dyBase + r*dyRow, _scaledY + r*_scaledRowY, dw);
     }
+    uint8_t *dcBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+    size_t dcRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+    size_t cBytes = (dw/2) * 2;
+    for (size_t r = 0; r < dh/2; r++) {
+        memcpy(dcBase + r*dcRow, _scaledC + r*_scaledRowC, cBytes);
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
 
     static int logN = 0;
-    if (++logN <= 3 || logN % 150 == 0) {
-        V28Log("INPLACE src=%zux%zu dst=%zux%zu ok=%d\n", sw, sh, dw, dh, ok);
+    if (++logN <= 3 || logN % 300 == 0) {
+        V28Log("INPLACE write dst=%zux%zu gen=%llu scaledGen=%llu\n",
+               dw, dh, gen, _lastScaledGeneration);
     }
-
-    CFRelease(src);
-    return ok;
+    return YES;
 }
 
 @end
