@@ -158,6 +158,9 @@ static SDPInfo *parseSDP(NSString *sdp) {
     int _threadStarted;
     int _state;
     int _decodedFrames;
+    int _badFrameStreak;       // consecutive -12909 decode failures
+    BOOL _awaitingIDR;         // after decoder rebuild: drop P/B until an IDR arrives
+    BOOL _auHasIDR;            // current access unit contains an IDR slice
     NSString *_lastError;
 
     CMVideoFormatDescriptionRef _fmtDesc;
@@ -203,8 +206,10 @@ static void VTOutputCallback(void *refCon,
     VideoPipeline *self = (__bridge VideoPipeline *)refCon;
     if (status == noErr && imageBuffer != NULL) {
         [self setLatestImage:imageBuffer];
+        [self noteDecodeResultOK:YES];
     } else {
         V28Log("VT decode callback status=%d img=%p\n", (int)status, imageBuffer);
+        [self noteDecodeResultOK:NO];
     }
 }
 
@@ -227,6 +232,9 @@ static void VTOutputCallback(void *refCon,
         _stateLock = [NSLock new];
         _frameData = [NSMutableData data];
         _nalBuf = [NSMutableData data];
+        _auHasIDR = NO;
+        _awaitingIDR = NO;
+        _badFrameStreak = 0;
     }
     return self;
 }
@@ -521,6 +529,9 @@ static void *RTSPThreadEntry(void *arg) {
 
     uint8_t nalType = payload[0] & 0x1f;
 
+    // IDR (nal_type=5) sets _auHasIDR so the decoder can resync on a clean
+    // keyframe after a bad-data streak (see decodeAccessUnit).
+
     if (nalType == 28) {
         // FU-A: fragments of ONE NALU. Accumulate raw bytes with NO length
         // prefix, then emit ONE 4-byte prefix when the NALU completes.
@@ -528,6 +539,7 @@ static void *RTSPThreadEntry(void *arg) {
         if (payloadLen < 2) return;
         uint8_t fuHeader = payload[1];
         uint8_t realType = fuHeader & 0x1f;
+        if (realType == 5) _auHasIDR = YES;
         BOOL start = (fuHeader & 0x80) != 0;
         BOOL end   = (fuHeader & 0x40) != 0;
         uint8_t reconstructed = (payload[0] & 0xe0) | realType;
@@ -551,6 +563,7 @@ static void *RTSPThreadEntry(void *arg) {
             pos += 2;
             if (nalLen <= 0 || pos + nalLen > payloadLen) break;
             uint8_t innerType = payload[pos] & 0x1f;
+            if (innerType == 5) _auHasIDR = YES;
             if (innerType != 7 && innerType != 8) { // skip in-band SPS/PPS
                 [self appendLengthPrefixed:(payload + pos) length:nalLen];
             }
@@ -560,13 +573,45 @@ static void *RTSPThreadEntry(void *arg) {
     } else {
         // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
         if (nalType == 7 || nalType == 8) return;
+        if (nalType == 5) _auHasIDR = YES;
         [self appendLengthPrefixed:payload length:payloadLen];
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
     }
 }
 
 - (void)decodeAccessUnit {
-    if (_frameData.length == 0 || !_vtSession) return;
+    if (_frameData.length == 0) { _auHasIDR = NO; return; }
+    if (!_vtSession) { [_frameData setLength:0]; _auHasIDR = NO; return; }
+
+    // Bad-data recovery: a run of -12909 means VT's reference chain is poisoned
+    // (every following P/B frame fails until a fresh IDR arrives). Rebuild the
+    // decoder here on the RTP thread, then drop non-IDR AUs until an IDR seeds
+    // a clean reference chain. This turns a multi-second freeze into ~1 GOP.
+    if (_badFrameStreak >= 12 && !_auHasIDR) {
+        V28Log("bad streak=%d, rebuild + wait IDR\n", _badFrameStreak);
+        if (_vtSession) {
+            VTDecompressionSessionInvalidate(_vtSession);
+            CFRelease(_vtSession);
+            _vtSession = NULL;
+        }
+        [_frameData setLength:0];
+        [_nalBuf setLength:0];
+        [self rebuildSessionInPlace]; // sets _awaitingIDR, resets streak
+        _auHasIDR = NO;
+        return;
+    }
+    if (_awaitingIDR && !_auHasIDR) {
+        // decoder is fresh; P/B frames have no references, skip them
+        [_frameData setLength:0];
+        _auHasIDR = NO;
+        return;
+    }
+    if (_auHasIDR) {
+        // IDR accepted: seed the fresh decoder, clear the wait state
+        if (_awaitingIDR) V28Log("IDR received, decoder resynced\n");
+        _awaitingIDR = NO;
+    }
+    _auHasIDR = NO; // consumed for this AU
 
     CMBlockBufferRef blockBuf = NULL;
     OSStatus st = CMBlockBufferCreateWithMemoryBlock(
@@ -651,7 +696,24 @@ static void *RTSPThreadEntry(void *arg) {
                                                (__bridge CFDictionaryRef)dst,
                                                &cb, &_vtSession);
     V28Log("VT session REBUILD status=%d session=%p\n", (int)st, _vtSession);
+    _badFrameStreak = 0; // fresh decoder starts a clean reference chain
+    if (st == noErr && _vtSession) {
+        _awaitingIDR = YES; // drop non-keyframes until first IDR seeds references
+    }
     return (st == noErr && _vtSession != NULL);
+}
+
+// Callback thread only counts; all session mutation happens on the RTP thread
+// in decodeAccessUnit to avoid racing VTDecompressionSessionInvalidate.
+- (void)noteDecodeResultOK:(BOOL)ok {
+    if (ok) {
+        if (_badFrameStreak > 0) {
+            V28Log("decode recovered after %d bad frames\n", _badFrameStreak);
+            _badFrameStreak = 0;
+        }
+    } else {
+        if (_badFrameStreak < 1000) _badFrameStreak++;
+    }
 }
 
 - (void)resetDecoderSession {
