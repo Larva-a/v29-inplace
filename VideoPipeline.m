@@ -1,0 +1,643 @@
+//
+//  VideoPipeline.m
+//  v28video
+//
+//  RTSP-over-TCP client + RTP/H264 depacketizer + VideoToolbox decoder.
+//  Produces replacement CMSampleBuffers from the latest decoded frame.
+//
+
+#import "VideoPipeline.h"
+
+#import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <Accelerate/Accelerate.h>
+
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define V28_LOG_PATH_MAX 1024
+
+static void V28Log(const char *fmt, ...) {
+    const char *home = getenv("HOME");
+    char path[V28_LOG_PATH_MAX];
+    if (home != NULL && home[0] != '\0') {
+        snprintf(path, sizeof(path), "%s/Documents/aweme_v29.txt", home);
+    } else {
+        snprintf(path, sizeof(path), "/tmp/aweme_v29.txt");
+    }
+    FILE *fp = fopen(path, "a");
+    if (fp == NULL) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fflush(fp);
+    fclose(fp);
+}
+
+// ---------- little helpers ----------
+
+static int readExact(int fd, void *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, (char *)buf + got, len - got, 0);
+        if (n == 0) return -1;              // peer closed
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+// Read bytes until the double CRLF that terminates an RTSP response header.
+// Returns malloc'd buffer (caller frees), sets *usedLen.
+static char *readRTSPHeader(int fd, int *usedLen, int maxBytes) {
+    size_t cap = 4096;
+    if (cap > (size_t)maxBytes) cap = (size_t)maxBytes;
+    char *buf = (char *)malloc(cap);
+    size_t len = 0;
+    while (len + 1 < cap) {
+        ssize_t n = recv(fd, buf + len, 1, 0);
+        if (n == 0) { free(buf); return NULL; }
+        if (n < 0) { if (errno == EINTR) continue; free(buf); return NULL; }
+        len += 1;
+        buf[len] = '\0';
+        if (len >= 4 &&
+            buf[len-4] == '\r' && buf[len-3] == '\n' &&
+            buf[len-2] == '\r' && buf[len-1] == '\n') {
+            break;
+        }
+    }
+    *usedLen = (int)len;
+    return buf;
+}
+
+static int headerContentLength(const char *hdr) {
+    const char *p = strcasestr(hdr, "Content-Length:");
+    if (!p) return 0;
+    p += strlen("Content-Length:");
+    while (*p == ' ' || *p == '\t') p++;
+    return atoi(p);
+}
+
+static NSString *headerSession(const char *hdr) {
+    const char *p = strcasestr(hdr, "Session:");
+    if (!p) return nil;
+    p += strlen("Session:");
+    while (*p == ' ' || *p == '\t') p++;
+    const char *end = p;
+    while (*end && *end != '\r' && *end != '\n' && *end != ';') end++;
+    if (end == p) return nil;
+    return [[NSString alloc] initWithBytes:p length:(end - p) encoding:NSUTF8StringEncoding];
+}
+
+// ---------- SDP parsing ----------
+
+@interface SDPInfo : NSObject
+@property (nonatomic, copy) NSString *videoControl;
+@property (nonatomic, strong) NSData *sps;
+@property (nonatomic, strong) NSData *pps;
+@end
+@implementation SDPInfo
+@end
+
+static SDPInfo *parseSDP(NSString *sdp) {
+    SDPInfo *info = [SDPInfo new];
+    NSArray *lines = [sdp componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    BOOL inVideo = NO;
+    for (NSString *raw in lines) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([line hasPrefix:@"m="]) {
+            // New media section. Video only.
+            NSArray *parts = [[line substringFromIndex:2] componentsSeparatedByString:@" "];
+            inVideo = (parts.count > 0 && [parts[0] isEqualToString:@"video"]);
+            continue;
+        }
+        if (!inVideo) continue;
+
+        if ([line hasPrefix:@"a=control:"]) {
+            NSString *c = [line substringFromIndex:strlen("a=control:")];
+            if (c.length > 0) info.videoControl = c;
+        } else if ([line hasPrefix:@"a=fmtp:"]) {
+            NSRange r = [line rangeOfString:@"sprop-parameter-sets="];
+            if (r.location != NSNotFound) {
+                NSString *tail = [line substringFromIndex:r.location + r.length];
+                NSArray *setParts = [tail componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \t\r\n"]];
+                NSMutableArray *decoded = [NSMutableArray array];
+                for (NSString *b64 in setParts) {
+                    if (b64.length == 0) continue;
+                    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                    if (d && d.length > 1) [decoded addObject:d];
+                    if (decoded.count >= 2) break;
+                }
+                if (decoded.count >= 1) info.sps = decoded[0];
+                if (decoded.count >= 2) info.pps = decoded[1];
+            }
+        }
+    }
+    return info;
+}
+
+// ---------- VideoPipeline ----------
+
+@interface VideoPipeline () {
+    int _sock;
+    pthread_t _thread;
+    int _threadStarted;
+    int _state;
+    int _decodedFrames;
+    NSString *_lastError;
+
+    CMVideoFormatDescriptionRef _fmtDesc;
+    VTDecompressionSessionRef _vtSession;
+
+    NSMutableData *_frameData;     // length-prefixed NALUs for current access unit
+    NSMutableData *_nalBuf;        // current NAL unit reassembly (raw bytes, no prefix)
+
+    CVImageBufferRef _latestImage; // retained
+    NSLock *_imageLock;
+    NSLock *_stateLock;
+    NSString *_rtspURL;
+}
+- (void)decodeAccessUnit;
+- (void)setLatestImage:(CVImageBufferRef)img;
+- (void)handleRTPPacket:(unsigned char *)pkt length:(int)len;
+- (void)appendLengthPrefixed:(const unsigned char *)data length:(size_t)len;
+- (void)rtspMain;
+- (void)sendRequest:(int)fd method:(NSString *)method url:(NSString *)url
+            headers:(NSString *)extraHeaders cseq:(int)cseq;
+@end
+
+static void *RTSPThreadEntry(void *arg);
+
+static void VTOutputCallback(void *refCon,
+                             void *frameRefCon,
+                             OSStatus status,
+                             VTDecodeInfoFlags infoFlags,
+                             CVImageBufferRef imageBuffer,
+                             CMTime presentationTimeStamp,
+                             CMTime presentationDuration) {
+    (void)frameRefCon; (void)infoFlags; (void)presentationTimeStamp; (void)presentationDuration;
+    VideoPipeline *self = (__bridge VideoPipeline *)refCon;
+    if (status == noErr && imageBuffer != NULL) {
+        [self setLatestImage:imageBuffer];
+    } else {
+        V28Log("VT decode callback status=%d img=%p\n", (int)status, imageBuffer);
+    }
+}
+
+@implementation VideoPipeline
+
++ (instancetype)sharedPipeline {
+    static VideoPipeline *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[VideoPipeline alloc] init]; });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sock = -1;
+        _state = 0;
+        _decodedFrames = 0;
+        _imageLock = [NSLock new];
+        _stateLock = [NSLock new];
+        _frameData = [NSMutableData data];
+        _nalBuf = [NSMutableData data];
+    }
+    return self;
+}
+
+- (int)decodedFrameCount { return _decodedFrames; }
+- (int)rtspState { return _state; }
+- (NSString *)lastError { return _lastError; }
+
+- (void)startWithURL:(NSString *)url {
+    [_stateLock lock];
+    if (_threadStarted) { [_stateLock unlock]; return; }
+    _threadStarted = 1;
+    [_stateLock unlock];
+
+    NSString *captured = [url copy];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&_thread, &attr, RTSPThreadEntry, (__bridge void *)self);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        V28Log("pthread_create failed rc=%d\n", rc);
+    } else {
+        V28Log("v28 pipeline start url=%s\n", captured.UTF8String);
+    }
+    // Keep the URL alive on self
+    _rtspURL = captured;
+}
+
+static void *RTSPThreadEntry(void *arg) {
+    @autoreleasepool {
+        VideoPipeline *self = (__bridge VideoPipeline *)arg;
+        [self rtspMain];
+    }
+    return NULL;
+}
+
+- (void)sendRequest:(int)fd method:(NSString *)method url:(NSString *)url
+            headers:(NSString *)extraHeaders cseq:(int)cseq {
+    NSString *req = [NSString stringWithFormat:
+        @"%@ %@ RTSP/1.0\r\nCSeq: %d\r\n%@\r\n",
+        method, url, cseq, (extraHeaders ? extraHeaders : @"")];
+    const char *s = req.UTF8String;
+    ssize_t n = send(fd, s, strlen(s), 0);
+    V28Log("RTSP send %s cseq=%d bytes=%zd\n", method.UTF8String, cseq, n);
+}
+
+- (void)rtspMain {
+    NSString *url = _rtspURL;
+    NSURLComponents *comp = [NSURLComponents componentsWithString:url];
+    NSString *host = comp.host;
+    int port = comp.port.intValue ?: 8555;
+    NSString *path = comp.path ?: @"/live/obs";
+    if (path.length == 0) path = @"/";
+
+    V28Log("RTSP resolve host=%s port=%d path=%s\n", host.UTF8String, port, path.UTF8String);
+
+    struct hostent *he = gethostbyname(host.UTF8String);
+    if (!he) {
+        _lastError = @"dns_fail";
+        V28Log("RTSP DNS fail\n");
+        return;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { _lastError = @"socket_fail"; return; }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        _lastError = @"connect_fail";
+        V28Log("RTSP connect fail errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    _sock = fd;
+    V28Log("RTSP connected\n");
+
+    int cseq = 1;
+
+    // OPTIONS
+    [self sendRequest:fd method:@"OPTIONS" url:@"*" headers:nil cseq:cseq++];
+    int used = 0;
+    char *hdr = readRTSPHeader(fd, &used, 65536);
+    if (!hdr) { V28Log("RTSP no OPTIONS response\n"); close(fd); return; }
+    V28Log("RTSP OPTIONS resp len=%d\n", used);
+    free(hdr);
+
+    // DESCRIBE
+    [self sendRequest:fd method:@"DESCRIBE" url:url
+              headers:@"Accept: application/sdp\r\n" cseq:cseq++];
+    int clen = 0;
+    hdr = readRTSPHeader(fd, &used, 65536);
+    if (!hdr) { V28Log("RTSP no DESCRIBE response\n"); close(fd); return; }
+    clen = headerContentLength(hdr);
+    V28Log("RTSP DESCRIBE resp len=%d contentLength=%d\n", used, clen);
+    char *body = NULL;
+    if (clen > 0) {
+        body = (char *)malloc(clen + 1);
+        if (readExact(fd, body, clen) != 0) {
+            V28Log("RTSP SDP body short\n");
+            free(body); free(hdr); close(fd); return;
+        }
+        body[clen] = '\0';
+    }
+    free(hdr);
+
+    NSString *sdpStr = body ? [NSString stringWithUTF8String:body] : nil;
+    SDPInfo *sdp = parseSDP(sdpStr);
+    free(body);
+
+    V28Log("RTSP SDP videoControl=%s sps=%lu pps=%lu\n",
+           sdp.videoControl.UTF8String ?: "(nil)",
+           (unsigned long)sdp.sps.length, (unsigned long)sdp.pps.length);
+
+    if (!sdp.videoControl || !sdp.sps || !sdp.pps) {
+        _lastError = @"sdp_missing_params";
+        V28Log("RTSP SDP missing control/SPS/PPS\n");
+        close(fd);
+        return;
+    }
+
+    // Build format description from SPS/PPS (AVCC, 4-byte NAL length)
+    if (!_fmtDesc) {
+        const uint8_t *ps[2] = { sdp.sps.bytes, sdp.pps.bytes };
+        size_t sizes[2] = { sdp.sps.length, sdp.pps.length };
+        OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            NULL, 2, ps, sizes, 4, &_fmtDesc);
+        V28Log("VT format desc status=%d desc=%p\n", (int)st, _fmtDesc);
+        if (st != noErr || !_fmtDesc) { _lastError = @"fmt_desc_fail"; close(fd); return; }
+    }
+
+    // VideoToolbox decode session
+    if (!_vtSession) {
+        NSDictionary *dst = @{
+            (__bridge id)kCVPixelBufferPixelFormatTypeKey:
+                @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        };
+        VTDecompressionOutputCallbackRecord cb;
+        cb.decompressionOutputCallback = VTOutputCallback;
+        cb.decompressionOutputRefCon = (__bridge void *)self;
+        OSStatus st = VTDecompressionSessionCreate(
+            NULL, _fmtDesc, NULL,
+            (__bridge CFDictionaryRef)dst,
+            &cb, &_vtSession);
+        V28Log("VT session create status=%d session=%p\n", (int)st, _vtSession);
+        if (st != noErr || !_vtSession) { _lastError = @"vt_session_fail"; close(fd); return; }
+    }
+
+    // SETUP (video track, interleaved 0-1)
+    NSString *controlURL = sdp.videoControl;
+    if ([controlURL hasPrefix:@"rtsp://"]) {
+        // absolute
+    } else {
+        if ([controlURL hasPrefix:@"/"]) {
+            controlURL = [NSString stringWithFormat:@"rtsp://%@:%d%@", host, port, controlURL];
+        } else {
+            controlURL = [NSString stringWithFormat:@"%@/%@", url, controlURL];
+        }
+    }
+    [self sendRequest:fd method:@"SETUP" url:controlURL
+              headers:@"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n" cseq:cseq++];
+    hdr = readRTSPHeader(fd, &used, 65536);
+    if (!hdr) { V28Log("RTSP no SETUP response\n"); close(fd); return; }
+    NSString *session = headerSession(hdr);
+    V28Log("RTSP SETUP resp len=%d session=%s\n", used, session.UTF8String ?: "(nil)");
+    free(hdr);
+    if (!session) { _lastError = @"no_session"; close(fd); return; }
+
+    // PLAY
+    NSString *playHdr = [NSString stringWithFormat:@"Session: %@\r\n", session];
+    [self sendRequest:fd method:@"PLAY" url:url headers:playHdr cseq:cseq++];
+    hdr = readRTSPHeader(fd, &used, 65536);
+    if (!hdr) { V28Log("RTSP no PLAY response\n"); close(fd); return; }
+    V28Log("RTSP PLAY resp len=%d\n", used);
+    free(hdr);
+
+    _state = 2; // playing
+    V28Log("RTSP PLAYING, entering RTP loop\n");
+
+    // RTP over TCP interleaved loop
+    unsigned char hdr4[4];
+    size_t rtpCount = 0, badHdr = 0;
+    while (1) {
+        if (readExact(fd, hdr4, 4) != 0) { V28Log("RTP loop: socket closed\n"); break; }
+        if (hdr4[0] != '$') {
+            badHdr++;
+            if (badHdr > 16) { V28Log("RTP loop: too many bad headers, quit\n"); break; }
+            continue;
+        }
+        int channel = hdr4[1];
+        int pktLen = (hdr4[2] << 8) | hdr4[3];
+        if (pktLen <= 0 || pktLen > 65535) continue;
+        unsigned char *pkt = (unsigned char *)malloc(pktLen);
+        if (readExact(fd, pkt, pktLen) != 0) { free(pkt); break; }
+        rtpCount++;
+
+        if (channel == 0) {
+            [self handleRTPPacket:pkt length:pktLen];
+        }
+        free(pkt);
+
+        if (rtpCount % 500 == 0) {
+            V28Log("RTP packets=%lu decoded=%d\n",
+                   (unsigned long)rtpCount, _decodedFrames);
+        }
+    }
+
+    _state = 3;
+    _lastError = @"rtp_loop_end";
+    V28Log("RTSP loop ended, packets=%lu decoded=%d\n",
+           (unsigned long)rtpCount, _decodedFrames);
+    close(fd);
+    _sock = -1;
+}
+
+- (void)appendLengthPrefixed:(const unsigned char *)data length:(size_t)len {
+    if (len == 0) return;
+    unsigned char prefix[4];
+    prefix[0] = (len >> 24) & 0xff;
+    prefix[1] = (len >> 16) & 0xff;
+    prefix[2] = (len >> 8) & 0xff;
+    prefix[3] = len & 0xff;
+    [_frameData appendBytes:prefix length:4];
+    [_frameData appendBytes:data length:len];
+}
+
+- (void)handleRTPPacket:(unsigned char *)pkt length:(int)len {
+    if (len < 12) return;
+    int marker = (pkt[1] >> 7) & 0x01;
+
+    // RTP header length + CSRC + extension
+    int csrcCount = pkt[0] & 0x0f;
+    int offset = 12 + csrcCount * 4;
+    if ((pkt[0] >> 4) & 0x01) { // extension bit
+        if (offset + 4 > len) return;
+        int extWords = (pkt[offset+2] << 8) | pkt[offset+3];
+        offset += 4 + extWords * 4;
+    }
+    if (offset >= len) return;
+
+    unsigned char *payload = pkt + offset;
+    int payloadLen = len - offset;
+    if (payloadLen < 1) return;
+
+    uint8_t nalType = payload[0] & 0x1f;
+
+    if (nalType == 28) {
+        // FU-A: fragments of ONE NALU. Accumulate raw bytes with NO length
+        // prefix, then emit ONE 4-byte prefix when the NALU completes.
+        // (Emitting a prefix per fragment produces malformed data -> VT -12909.)
+        if (payloadLen < 2) return;
+        uint8_t fuHeader = payload[1];
+        uint8_t realType = fuHeader & 0x1f;
+        BOOL start = (fuHeader & 0x80) != 0;
+        BOOL end   = (fuHeader & 0x40) != 0;
+        uint8_t reconstructed = (payload[0] & 0xe0) | realType;
+        if (start) {
+            [_nalBuf setLength:0];
+            [_nalBuf appendBytes:&reconstructed length:1];
+        }
+        if (_nalBuf.length > 0 && payloadLen > 2) {
+            [_nalBuf appendBytes:(payload + 2) length:(payloadLen - 2)];
+        }
+        if (end && _nalBuf.length > 1) {
+            [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
+            [_nalBuf setLength:0];
+        }
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
+    } else if (nalType == 24) {
+        // STAP-A aggregation: each contained NAL is a complete NALU -> own prefix.
+        int pos = 1;
+        while (pos + 2 <= payloadLen) {
+            int nalLen = (payload[pos] << 8) | payload[pos+1];
+            pos += 2;
+            if (nalLen <= 0 || pos + nalLen > payloadLen) break;
+            uint8_t innerType = payload[pos] & 0x1f;
+            if (innerType != 7 && innerType != 8) { // skip in-band SPS/PPS
+                [self appendLengthPrefixed:(payload + pos) length:nalLen];
+            }
+            pos += nalLen;
+        }
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
+    } else {
+        // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
+        if (nalType == 7 || nalType == 8) return;
+        [self appendLengthPrefixed:payload length:payloadLen];
+        if (marker && _frameData.length > 0) [self decodeAccessUnit];
+    }
+}
+
+- (void)decodeAccessUnit {
+    if (_frameData.length == 0 || !_vtSession) return;
+
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        (void *)_frameData.bytes,
+        _frameData.length,
+        kCFAllocatorNull,
+        NULL, 0, _frameData.length,
+        kCMBlockBufferAssureMemoryNowFlag | kCMBlockBufferAlwaysCopyDataFlag,
+        &blockBuf);
+    if (st != noErr || !blockBuf) {
+        V28Log("CMBlockBufferCreate failed status=%d\n", (int)st);
+        [_frameData setLength:0];
+        return;
+    }
+
+    CMSampleBufferRef sampleBuf = NULL;
+    CMTime ts = CMTimeMake(_decodedFrames, 90000);
+    CMSampleTimingInfo timing = { kCMTimeInvalid, ts, kCMTimeInvalid };
+    size_t sampleSize = _frameData.length;
+    st = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, blockBuf, _fmtDesc,
+        1, 1, &timing, 1, &sampleSize, &sampleBuf);
+    CFRelease(blockBuf);
+    if (st != noErr || !sampleBuf) {
+        V28Log("CMSampleBufferCreate failed status=%d\n", (int)st);
+        [_frameData setLength:0];
+        return;
+    }
+
+    VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+    st = VTDecompressionSessionDecodeFrame(_vtSession, sampleBuf, flags, NULL, NULL);
+    CFRelease(sampleBuf);
+    [_frameData setLength:0];
+
+    if (st != noErr) {
+        V28Log("VT decode frame status=%d\n", (int)st);
+    } else {
+        _decodedFrames++;
+        if (_decodedFrames <= 3 || _decodedFrames % 150 == 0) {
+            V28Log("VT submitted frame=%d auBytes=%lu\n",
+                   _decodedFrames, (unsigned long)sampleSize);
+        }
+    }
+}
+
+- (void)setLatestImage:(CVImageBufferRef)img {
+    if (!img) return;
+    CFRetain(img);
+    [_imageLock lock];
+    if (_latestImage) CFRelease(_latestImage);
+    _latestImage = img;
+    [_imageLock unlock];
+}
+
+- (BOOL)copyLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dst {
+    if (!dst) return NO;
+
+    [_imageLock lock];
+    CVImageBufferRef src = _latestImage;
+    if (src) CFRetain(src);
+    [_imageLock unlock];
+    if (!src) return NO;
+
+    BOOL ok = NO;
+    OSType sf = CVPixelBufferGetPixelFormatType(src);
+    OSType df = CVPixelBufferGetPixelFormatType(dst);
+    size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
+    size_t dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
+
+    // Both must be 8-bit biplanar YCbCr 4:2:0 (VideoRange or FullRange).
+    BOOL s420 = (sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                 sf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    BOOL d420 = (df == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                 df == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+
+    if (s420 && d420 && CVPixelBufferGetPlaneCount(src) >= 2 &&
+        CVPixelBufferGetPlaneCount(dst) >= 2) {
+        CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferLockBaseAddress(dst, 0);
+
+        // Luma plane
+        vImage_Buffer sy = {
+            CVPixelBufferGetBaseAddressOfPlane(src, 0),
+            sh, sw, CVPixelBufferGetBytesPerRowOfPlane(src, 0)
+        };
+        vImage_Buffer dy = {
+            CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+            dh, dw, CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
+        };
+        vImage_Error e1 = vImageScale_Planar8(&sy, &dy, NULL, kvImageNoFlags);
+
+        // Chroma plane (interleaved CbCr, half resolution)
+        vImage_Buffer sc = {
+            CVPixelBufferGetBaseAddressOfPlane(src, 1),
+            sh/2, sw/2, CVPixelBufferGetBytesPerRowOfPlane(src, 1)
+        };
+        vImage_Buffer dc = {
+            CVPixelBufferGetBaseAddressOfPlane(dst, 1),
+            dh/2, dw/2, CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
+        };
+        vImage_Error e2 = vImageScale_CbCr8(&sc, &dc, NULL, kvImageNoFlags);
+
+        CVPixelBufferUnlockBaseAddress(dst, 0);
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+
+        if (e1 == kvImageNoError && e2 == kvImageNoError) {
+            ok = YES;
+        } else {
+            V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
+        }
+    } else {
+        V28Log("INPLACE unsupported srcFmt=%d dstFmt=%d planes=%d/%d\n",
+               (int)sf, (int)df,
+               (int)CVPixelBufferGetPlaneCount(src),
+               (int)CVPixelBufferGetPlaneCount(dst));
+    }
+
+    static int logN = 0;
+    if (++logN <= 3 || logN % 150 == 0) {
+        V28Log("INPLACE src=%zux%zu dst=%zux%zu ok=%d\n", sw, sh, dw, dh, ok);
+    }
+
+    CFRelease(src);
+    return ok;
+}
+
+@end
