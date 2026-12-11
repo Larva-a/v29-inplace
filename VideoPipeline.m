@@ -256,10 +256,13 @@ static void *RTSPThreadEntry(void *arg) {
             V28Log("RTSP session attempt=%d\n", ++attempt);
             [self rtspMain];
         }
-        // Socket closed / timeout / stream end: reconnect after a short backoff.
-        // Keep _latestImage as-is so the camera keeps showing the last frame
-        // instead of going black while we reconnect.
-        usleep(1000000); // 1s
+        // Socket closed / timeout / stream end. The VT decoder session can get
+        // wedged after a stream of -12909 bad-data frames (it stops emitting
+        // callbacks while RTP keeps flowing). Rebuilding the session on every
+        // reconnect guarantees a clean decoder state. Keep _latestImage so the
+        // camera shows the last frame (no black) during the gap.
+        [self resetDecoderSession];
+        usleep(500000); // 0.5s backoff
     }
     return NULL;
 }
@@ -413,6 +416,8 @@ static void *RTSPThreadEntry(void *arg) {
     // RTP over TCP interleaved loop
     unsigned char hdr4[4];
     size_t rtpCount = 0, badHdr = 0;
+    uint64_t lastGen = _imageGeneration;
+    size_t lastGenRtpCount = 0;
     while (1) {
         if (readExact(fd, hdr4, 4) != 0) { V28Log("RTP loop: socket closed\n"); break; }
         if (hdr4[0] != '$') {
@@ -435,6 +440,18 @@ static void *RTSPThreadEntry(void *arg) {
         if (rtpCount % 500 == 0) {
             V28Log("RTP packets=%lu decoded=%d\n",
                    (unsigned long)rtpCount, _decodedFrames);
+        }
+        // Watchdog: if RTP keeps flowing but no new decoded frame has been
+        // produced for >3000 packets (~6s), the VT session is wedged. Break out
+        // so the thread rebuilds the decoder and reconnects. Otherwise the
+        // camera would show a frozen frame forever even though the socket is up.
+        if (_imageGeneration != lastGen) {
+            lastGen = _imageGeneration;
+            lastGenRtpCount = rtpCount;
+        } else if (rtpCount - lastGenRtpCount > 3000) {
+            V28Log("RTP watchdog: no decoded frame for %lu packets, reset session\n",
+                   (unsigned long)(rtpCount - lastGenRtpCount));
+            break;
         }
     }
 
@@ -567,6 +584,23 @@ static void *RTSPThreadEntry(void *arg) {
                    _decodedFrames, (unsigned long)sampleSize);
         }
     }
+}
+
+- (void)resetDecoderSession {
+    if (_vtSession) {
+        // Drain any pending async frames before invalidating.
+        VTDecompressionSessionWaitForAsynchronousFrames(_vtSession);
+        VTDecompressionSessionInvalidate(_vtSession);
+        CFRelease(_vtSession);
+        _vtSession = NULL;
+    }
+    if (_fmtDesc) {
+        CFRelease(_fmtDesc);
+        _fmtDesc = NULL;
+    }
+    [_frameData setLength:0];
+    [_nalBuf setLength:0];
+    V28Log("VT session reset (decoder rebuilt on next connect)\n");
 }
 
 - (void)setLatestImage:(CVImageBufferRef)img {
