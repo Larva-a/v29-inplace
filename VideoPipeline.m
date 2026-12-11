@@ -167,6 +167,8 @@ static SDPInfo *parseSDP(NSString *sdp) {
     NSMutableData *_nalBuf;        // current NAL unit reassembly (raw bytes, no prefix)
 
     CVImageBufferRef _latestImage; // retained
+    uint64_t _imageGeneration;      // bumped on every NEW decoded frame
+    uint64_t _lastScaledGeneration; // generation last scaled into the camera buffer
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -573,6 +575,7 @@ static void *RTSPThreadEntry(void *arg) {
     [_imageLock lock];
     if (_latestImage) CFRelease(_latestImage);
     _latestImage = img;
+    _imageGeneration++;
     [_imageLock unlock];
 }
 
@@ -581,9 +584,25 @@ static void *RTSPThreadEntry(void *arg) {
 
     [_imageLock lock];
     CVImageBufferRef src = _latestImage;
+    uint64_t gen = _imageGeneration;
     if (src) CFRetain(src);
     [_imageLock unlock];
     if (!src) return NO;
+
+    // Frame de-dup: the camera fires ~30fps but OBS source is ~24fps (and with
+    // decode drops far fewer). If no NEW decoded frame arrived since the last
+    // scale (generation unchanged), skip the expensive vImage rescale entirely.
+    // The camera buffer already holds the previous frame's pixels -> no black,
+    // no flicker. This cuts CPU by ~6x and lets the audio thread breathe.
+    if (gen == _lastScaledGeneration) {
+        static uint64_t s_skip = 0;
+        s_skip++;
+        if (s_skip % 300 == 0) {
+            V28Log("DE-DUP skipped=%llu (reusing last frame, no rescale)\n", s_skip);
+        }
+        CFRelease(src);
+        return YES; // "frame present", but no work done
+    }
 
     BOOL ok = NO;
     OSType sf = CVPixelBufferGetPixelFormatType(src);
@@ -629,6 +648,7 @@ static void *RTSPThreadEntry(void *arg) {
 
         if (e1 == kvImageNoError && e2 == kvImageNoError) {
             ok = YES;
+            _lastScaledGeneration = gen; // mark this generation as written
         } else {
             V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
         }
