@@ -84,8 +84,10 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     }
     // got == cap: full fresh buffer.
 
-    if (g_underruns && (g_totalCB % 300) == 0) {
-        AMLog("MONITOR cb=%u under=%u\n", g_totalCB, g_underruns);
+    // v42f: log every ~4s regardless, so a short test still shows whether
+    // underruns are accumulating (under grows) or it is steady-state hiss.
+    if ((g_totalCB % 100) == 0) {
+        AMLog("MONITOR cb=%u under=%u lastGot=%u\n", g_totalCB, g_underruns, got);
     }
 
     if (gen != g_gen) return;                 // stop may have happened mid-read
