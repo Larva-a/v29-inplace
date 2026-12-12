@@ -161,6 +161,7 @@ static SDPInfo *parseSDP(NSString *sdp) {
     int _badFrameStreak;       // consecutive -12909 decode failures
     BOOL _awaitingIDR;         // after decoder rebuild: drop P/B until an IDR arrives
     BOOL _auHasIDR;            // current access unit contains an IDR slice
+    int _droppedBFrames;       // B slices skipped (incompatible with iOS VT)
     NSString *_lastError;
 
     CMVideoFormatDescriptionRef _fmtDesc;
@@ -454,8 +455,8 @@ static void *RTSPThreadEntry(void *arg) {
         free(pkt);
 
         if (rtpCount % 500 == 0) {
-            V28Log("RTP packets=%lu decoded=%d\n",
-                   (unsigned long)rtpCount, _decodedFrames);
+            V28Log("RTP packets=%lu decoded=%d droppedB=%d\n",
+                   (unsigned long)rtpCount, _decodedFrames, _droppedBFrames);
         }
         // Watchdog: if RTP keeps flowing but no new decoded frame has been
         // produced for >3000 packets (~6s), the VT session is wedged. Break out
@@ -480,6 +481,55 @@ static void *RTSPThreadEntry(void *arg) {
            (unsigned long)rtpCount, _decodedFrames);
     close(fd);
     _sock = -1;
+}
+
+// Decode one unsigned Exp-Golomb code from an RBSP bitstream.
+// Returns the code value and advances *bitPos. Returns -1 on overflow.
+static int readUE(const unsigned char *buf, size_t len, int *bitPos) {
+    int zeros = 0;
+    while (*bitPos < (int)(len * 8)) {
+        int bit = (buf[*bitPos >> 3] >> (7 - (*bitPos & 7))) & 1;
+        (*bitPos)++;
+        if (bit) break;
+        if (++zeros > 32) return -1;
+    }
+    if (*bitPos > (int)(len * 8)) return -1;
+    unsigned int suffix = 0;
+    for (int i = 0; i < zeros; i++) {
+        if (*bitPos >= (int)(len * 8)) return -1;
+        int bit = (buf[*bitPos >> 3] >> (7 - (*bitPos & 7))) & 1;
+        suffix = (suffix << 1) | bit;
+        (*bitPos)++;
+    }
+    return (int)((1u << zeros) - 1 + suffix);
+}
+
+// Determine whether a VCL NALU (nal_type 1 or 5) is a B slice by parsing
+// slice_type from the slice header. B slices are non-reference (verified:
+// 810/810 B frames had nal_ref_idc=0) and are the sole cause of iOS
+// VideoToolbox -12909 on this High-profile stream (64.6% of frames are B).
+// Dropping them is safe: P/I frames never reference B frames.
+// arg nal points at the nal header byte; nalLen includes it.
+static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
+    if (nalLen < 3) return NO;
+    int nalType = nal[0] & 0x1f;
+    if (nalType != 1 && nalType != 5) return NO; // only VCL slices
+    // Build RBSP by removing emulation-prevention bytes (0x00 0x00 0x03).
+    unsigned char rbsp[64];
+    size_t rlen = 0, zeros = 0;
+    for (size_t i = 1; i < nalLen && rlen < sizeof(rbsp); i++) {
+        unsigned char b = nal[i];
+        if (zeros >= 2 && b == 0x03) { zeros = 0; continue; }
+        rbsp[rlen++] = b;
+        zeros = (b == 0) ? zeros + 1 : 0;
+    }
+    if (rlen < 2) return NO;
+    int bitPos = 0;
+    if (readUE(rbsp, rlen, &bitPos) < 0) return NO; // first_mb_in_slice
+    int st = readUE(rbsp, rlen, &bitPos);           // slice_type
+    if (st < 0) return NO;
+    int base = (st <= 4) ? st : st - 5;   // 0..4 and 5..9 repeat P/B/I/SP/SI
+    return (base == 1);                   // slice_type B (1 or 6)
 }
 
 - (void)appendLengthPrefixed:(const unsigned char *)data length:(size_t)len {
@@ -545,7 +595,11 @@ static void *RTSPThreadEntry(void *arg) {
             [_nalBuf appendBytes:(payload + 2) length:(payloadLen - 2)];
         }
         if (end && _nalBuf.length > 1) {
-            [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
+            if (isBSlice(_nalBuf.bytes, _nalBuf.length)) {
+                _droppedBFrames++;
+            } else {
+                [self appendLengthPrefixed:_nalBuf.bytes length:_nalBuf.length];
+            }
             [_nalBuf setLength:0];
         }
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
@@ -558,7 +612,11 @@ static void *RTSPThreadEntry(void *arg) {
             if (nalLen <= 0 || pos + nalLen > payloadLen) break;
             uint8_t innerType = payload[pos] & 0x1f;
             if (innerType == 5) _auHasIDR = YES;
-            if (innerType != 7 && innerType != 8) { // skip in-band SPS/PPS
+            if (innerType == 7 || innerType == 8) { // skip in-band SPS/PPS
+                // no-op
+            } else if (isBSlice(payload + pos, nalLen)) {
+                _droppedBFrames++;
+            } else {
                 [self appendLengthPrefixed:(payload + pos) length:nalLen];
             }
             pos += nalLen;
@@ -567,6 +625,7 @@ static void *RTSPThreadEntry(void *arg) {
     } else {
         // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
         if (nalType == 7 || nalType == 8) return;
+        if (isBSlice(payload, payloadLen)) return; // drop non-reference B slice
         if (nalType == 5) _auHasIDR = YES;
         [self appendLengthPrefixed:payload length:payloadLen];
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
@@ -575,6 +634,29 @@ static void *RTSPThreadEntry(void *arg) {
 
 - (void)decodeAccessUnit {
     if (_frameData.length == 0) { _auHasIDR = NO; return; }
+    // After B slices are dropped, an AU may contain only SEI/AUD/filler NALUs.
+    // Feeding a sample with no VCL slice to VideoToolbox yields -12909. Scan
+    // the length-prefixed NALUs: require at least one VCL slice (nal 1 or 5).
+    {
+        BOOL hasVCL = NO;
+        const unsigned char *p = _frameData.bytes;
+        NSUInteger off = 0, total = _frameData.length;
+        while (off + 4 <= total) {
+            unsigned int nl = ((unsigned int)p[off] << 24) | ((unsigned int)p[off+1] << 16) |
+                               ((unsigned int)p[off+2] << 8) | p[off+3];
+            off += 4;
+            if (nl == 0 || off + nl > total) break;
+            int t = p[off] & 0x1f;
+            if (t == 1 || t == 5) { hasVCL = YES; break; }
+            off += nl;
+        }
+        if (!hasVCL) {
+            _droppedBFrames++;
+            [_frameData setLength:0];
+            _auHasIDR = NO;
+            return;
+        }
+    }
     if (!_vtSession) { [_frameData setLength:0]; _auHasIDR = NO; return; }
 
     // v30 "rebuild + wait IDR" recovery was REMOVED. Packet capture proved the
