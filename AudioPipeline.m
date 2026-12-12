@@ -55,6 +55,14 @@ typedef struct {
     size_t   ringFill;
     pthread_mutex_t ringLock;
 
+    // v42: second ring for the local speaker monitor (inner-record OFF).
+    int16_t *monRing;
+    size_t   monBytes;
+    size_t   monW;
+    size_t   monR;
+    size_t   monFill;
+    BOOL     monEnabled;
+
     uint64_t lastTS;
     // v41 sync: PLAY cursor on the 48kHz audio axis. baseTS is the RTP ts of
     // the first PCM sample ever written; consumedBytes counts bytes actually
@@ -91,6 +99,30 @@ static void RingAppend(AudioCtx *c, const void *src, size_t n) {
     }
     c->ringW = (w + n) % c->ringBytes;
     c->ringFill += n;
+    pthread_mutex_unlock(&c->ringLock);
+}
+
+// v42: mirror decoded PCM into the speaker-monitor ring. Dropping the oldest
+// bytes here is safe: this ring is only for local monitoring, never for the
+// live-stream mic injection.
+static void MonitorAppend(AudioCtx *c, const void *src, size_t n) {
+    if (!c || !c->monEnabled || !c->monRing || n == 0) return;
+    pthread_mutex_lock(&c->ringLock);
+    if (c->monFill + n > c->monBytes) {
+        size_t drop = c->monFill + n - c->monBytes;
+        c->monR = (c->monR + drop) % c->monBytes;
+        c->monFill -= drop;
+    }
+    size_t w = c->monW;
+    size_t first = c->monBytes - w;
+    if (n <= first) {
+        memcpy((uint8_t *)c->monRing + w, src, n);
+    } else {
+        memcpy((uint8_t *)c->monRing + w, src, first);
+        memcpy((uint8_t *)c->monRing, (const uint8_t *)src + first, n - first);
+    }
+    c->monW = (w + n) % c->monBytes;
+    c->monFill += n;
     pthread_mutex_unlock(&c->ringLock);
 }
 
@@ -221,6 +253,7 @@ static void AFSPacketListener(void *inClientData,
                                                        &frames, &outBuf, NULL);
         if ((st == noErr || st == 1) && outBuf.mBuffers[0].mDataByteSize > 0) {
             RingAppend(c, pcm, outBuf.mBuffers[0].mDataByteSize);
+            MonitorAppend(c, pcm, outBuf.mBuffers[0].mDataByteSize);
             totalSamples += frames;
             c->decodedFrames++;
         } else {
@@ -330,6 +363,8 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         gCtx = c;
         c->ringBytes = 48000 * 2 * 2 * 4;
         c->ring = (int16_t *)malloc(c->ringBytes);
+        c->monBytes = 48000 * 2 * 2;   // 1 second of monitor audio
+        c->monRing = (int16_t *)malloc(c->monBytes);
         pthread_mutex_init(&c->ringLock, NULL);
 
         OSStatus st = AudioFileStreamOpen(c, AFSPropertyListener, AFSPacketListener,
@@ -427,6 +462,43 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
 - (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes {
     // Legacy wrapper: neutral effects, no dither, no duck.
     return [self pullPCMInto:outBuf maxBytes:maxBytes abnoise:0 echoGuardGain:1.0f];
+}
+
+// v42 speaker monitor -------------------------------------------------------
+- (void)setMonitorEnabled:(BOOL)on {
+    AudioCtx *c = gCtx;
+    if (!c) return;
+    pthread_mutex_lock(&c->ringLock);
+    c->monEnabled = on ? YES : NO;
+    if (!on) { c->monR = 0; c->monW = 0; c->monFill = 0; }
+    pthread_mutex_unlock(&c->ringLock);
+    AOLog("MONITOR ring enabled=%d\n", on);
+}
+
+- (int)readMonitorPCM:(void *)outBuf maxBytes:(int)maxBytes {
+    AudioCtx *c = gCtx;
+    if (!c || !c->monRing || !outBuf || maxBytes <= 0) return 0;
+    pthread_mutex_lock(&c->ringLock);
+    int n = (int)(c->monFill < (size_t)maxBytes ? c->monFill : (size_t)maxBytes);
+    n -= (n % 4);  // whole stereo s16 frames
+    if (n > 0) {
+        size_t r = c->monR;
+        size_t first = c->monBytes - r;
+        if ((size_t)n <= first) {
+            memcpy(outBuf, (uint8_t *)c->monRing + r, (size_t)n);
+        } else {
+            memcpy(outBuf, (uint8_t *)c->monRing + r, first);
+            memcpy((uint8_t *)outBuf + first, c->monRing, (size_t)n - first);
+        }
+        c->monR = (r + (size_t)n) % c->monBytes;
+        c->monFill -= (size_t)n;
+    }
+    pthread_mutex_unlock(&c->ringLock);
+    return n;
+}
+
+- (void)feedAACAccessUnit:(const uint8_t *)au length:(size_t)len rtpTS:(uint64_t)ts {
+    DecodeAU(gCtx, au, len, ts);
 }
 
 - (uint64_t)lastAudioRTPTS { return gCtx ? gCtx->lastTS : 0; }
