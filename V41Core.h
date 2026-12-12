@@ -9,11 +9,16 @@
 
 + (instancetype)shared;
 
-// Resolve RTSP URL: "./Documents/v41_url.txt" override, else the LAN default.
+// Resolve the active source URL. Network uses the saved RTSP URL (file or
+// NSUserDefaults), USB uses the original tcp://0.0.0.0:8556?listen=1 form.
 - (NSString *)resolveURL;
+- (NSString *)networkURL;
+- (void)setNetworkURL:(NSString *)url;
 
-// Start (or restart) the shared RTSP session. Safe to call repeatedly.
+// Start (or restart) the shared session for the currently selected source.
 - (void)start;
+// v42: switch source: 1 network, 2 USB direct, 3 real camera.
+- (void)switchToSource:(int)source;
 
 // Current session state: 0 idle, 1 connecting, 2 playing, 3 error.
 - (int)state;
