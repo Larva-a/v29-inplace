@@ -1,6 +1,6 @@
 //
 //  AudioBus.m
-//  v40-complete
+//  v41-complete
 //
 
 #import "AudioBus.h"
@@ -14,7 +14,7 @@ typedef struct {
 
 @implementation AudioBus {
     NSMutableArray *_entries;   // NSValue-wrapped BusEntry tokens
-    V40AudioPolicy _policy;
+    V41AudioPolicy _policy;
     float _echoGain;
 }
 
@@ -29,14 +29,14 @@ typedef struct {
     self = [super init];
     if (self) {
         _entries = [NSMutableArray array];
-        _policy = V40AudioPolicyOBS;
+        _policy = V41AudioPolicyOBS;
         _echoGain = 0.15f;
     }
     return self;
 }
 
-- (V40AudioPolicy)policy { return _policy; }
-- (void)setPolicy:(V40AudioPolicy)policy { _policy = policy; }
+- (V41AudioPolicy)policy { return _policy; }
+- (void)setPolicy:(V41AudioPolicy)policy { _policy = policy; }
 
 - (float)echoGuardGain { return _echoGain; }
 - (void)setEchoGuardGain:(float)g {
