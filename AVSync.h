@@ -1,14 +1,20 @@
 //
 //  AVSync.h
-//  v40-complete - audio/video presentation alignment.
+//  v41-complete - audio/video presentation alignment (CORRECTED).
 //
-//  The RTSP stream carries one media clock: video RTP TS (90kHz) and audio
-//  RTP TS (48kHz) share the same wall-clock origin. VideoPipeline already
-//  writes pixels in-place into the app's own CMSampleBuffer (so the app keeps
-//  its native timing), while AudioPipeline hands out PCM on the capture clock.
-//  AVSync records both sides' progress so drift can be observed and, when
-//  needed, the audio ring can be nudged by dropping/duplicating a small PCM
-//  frame instead of shifting the video (which would break the app pipeline).
+//  The RTSP stream carries TWO independent RTP timestamp axes:
+//    video: 90kHz, AAC audio: 48kHz -- and their absolute origins are
+//    independent random values. You CANNOT subtract raw audioTS/48000 and
+//    videoTS/90000: that difference is a large constant, not a drift.
+//
+//  Correct method:
+//    1. Anchor each axis on its first observation -> relative seconds.
+//    2. Calibrate the fixed inter-axis offset over the first N pairs.
+//    3. drift = (aRel - vRel) - calibratedOffset.
+//    4. audio time must be the PLAY cursor (what is being fed to the app),
+//       not the newest DECODED timestamp sitting at the tail of the ring.
+//    5. audio ahead (drift>0) -> repeat a frame (slow content down);
+//       audio behind (drift<0) -> drop a frame (speed content up).
 //
 
 #import <Foundation/Foundation.h>
@@ -17,22 +23,21 @@
 
 + (instancetype)shared;
 
-// Called by VideoPipeline each time a frame is actually written in-place.
-// videoRTPTS is the 90kHz RTP timestamp of that frame.
+// video: 90kHz RTP TS of the frame actually written in-place this callback.
 - (void)noteVideoPresented:(uint64_t)videoRTPTS;
 
-// Called by AudioPipeline each time PCM is pulled by the mic hook.
-// audioRTPTS is the 48kHz RTP timestamp of the first sample handed out.
-- (void)noteAudioConsumed:(uint64_t)audioRTPTS;
+// audio: 48kHz RTP TS of the PCM block actually handed to the mic hook
+// (the PLAY cursor), not the newest decoded frame. Returns the pending
+// correction and clears it so it is applied exactly once.
+//   +N = drop N stereo frames (audio behind -> speed up)
+//   -N = repeat N stereo frames (audio ahead  -> slow down)
+- (int)noteAudioConsumedAndTakeAdjustment:(uint64_t)audioPlayRTPTS;
 
-// Signed drift in milliseconds: positive means audio is ahead of video.
-// Derived from (audioTS/48000 - videoTS/90000) at the matching anchor.
+// Legacy display-only probes (kept for source compatibility).
 - (double)driftMilliseconds;
-
-// Corrective action for the PCM pull: +N = drop N stereo frames,
-// -N = caller should repeat a frame, 0 = no change. Kept small to avoid
-// audible artifacts; clamped to +-8 frames per callback.
 - (int)pcmFrameAdjustment;
+- (int)consumePCMFrameAdjustment;
+- (void)noteAudioConsumed:(uint64_t)audioRTPTS;
 
 // Reset on RTSP reconnect.
 - (void)reset;
