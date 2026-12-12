@@ -53,10 +53,11 @@ static volatile uint32_t g_underruns = 0;
 static volatile uint32_t g_totalCB = 0;
 
 // v42h: one-pole low-pass state for the speaker monitor (per channel).
-// alpha=0.25 at 48kHz -> -3dB around 1.8kHz, strongly attenuates the 4-8kHz
-// band where the decoded hiss lives, while keeping voice 300-2kHz intact.
+// Tuned against the real dumped PCM: alpha=0.10 keeps voice 300-1k at -1.6dB
+// while cutting the hiss band 2-5kHz by ~8-9dB. (0.25 was too weak, 0.06
+// muffled voice by -3.6dB.) The injected live path is untouched.
 static float g_lp[2] = {0.f, 0.f};
-#define LP_ALPHA 0.25f
+#define LP_ALPHA 0.10f
 
 // v42g: one-shot PCM dump. Writes the exact DIGITAL samples handed to the
 // speaker AudioQueue as a standard 48kHz stereo s16 WAV. This settles the
