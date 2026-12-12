@@ -184,6 +184,7 @@ static SDPInfo *parseSDP(NSString *sdp) {
     BOOL _haveRTPTS;
 
     CVImageBufferRef _latestImage; // retained
+    uint64_t _latestFrameTS;        // 90kHz RTP TS of the latest decoded frame
     uint64_t _imageGeneration;      // bumped on every NEW decoded frame
     uint64_t _lastScaledGeneration; // generation last scaled into our cache
     // Cache of the last OBS frame scaled to camera size. We memcpy this into
@@ -857,6 +858,7 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
     [_imageLock lock];
     if (_latestImage) CFRelease(_latestImage);
     _latestImage = img;
+    _latestFrameTS = _haveRTPTS ? _curRTPTS : 0;
     _imageGeneration++;
     [_imageLock unlock];
 }
@@ -937,6 +939,14 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
                dw, dh, gen, _lastScaledGeneration);
     }
     return YES;
+}
+
+- (uint64_t)latestFrameRTPTS {
+    uint64_t ts = 0;
+    [_imageLock lock];
+    ts = _latestFrameTS;
+    [_imageLock unlock];
+    return ts;
 }
 
 @end
