@@ -31,6 +31,10 @@
 // invalidate a poisoned decoder so the next IDR starts a clean reference chain.
 - (void)noteDecodeResultOK:(BOOL)ok;
 
+// 90kHz RTP timestamp of the most recently decoded frame; AVSync reads this
+// to align the audio PCM clock against the video presentation.
+- (uint64_t)latestFrameRTPTS;
+
 // Diagnostics
 - (int)decodedFrameCount;
 - (int)rtspState;   // 0 idle, 1 connecting, 2 playing, 3 error
