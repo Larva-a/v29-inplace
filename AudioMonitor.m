@@ -1,33 +1,40 @@
 //
 //  AudioMonitor.m
-//  v42d-complete
+//  v42e-complete
 //
 //  Local speaker monitor. Mirrors the original VCamAudioMonitor:
 //    内录开: stopped  -> OBS audio injected into live only.
 //    内录关: running  -> the same OBS PCM played on the speaker.
 //
-//  v42d: underrun handling rewritten to remove the "滋滋" noise.
-//    - Larger AudioQueue buffers (85ms) instead of 21ms, so jitter is absorbed.
-//    - On underrun, do NOT zero-fill (that click per buffer is the static).
-//      Instead repeat the last good buffer with a short cross-fade, so there
-//      is no discontinuity at the seam.
-//    - Start with all-silence pre-roll is unavoidable at t=0, but after the
-//      first real frame every gap is smoothed.
+//  v42e fixes (based on aweme_v29-1.txt telemetry):
+//    - "under=198" froze after ~200 callbacks => all underruns were at STARTUP
+//      while the ring was still empty. Fix: PRE-ROLL gate — enable the ring,
+//      wait until >= 0.5s of PCM is buffered, THEN start the AudioQueue.
+//    - repeat-last-frame on underrun produced a periodic warble => replaced
+//      with silence plus a short fade at the seam (no click, no tone).
+//    - "enqueue ERR=-66632" (EnqueueDuringReset) came from enable->disable->
+//      stop with a callback in flight => generation token invalidates stale
+//      callbacks before the queue is disposed.
 //
 
 #import "AudioMonitor.h"
 #import "AudioPipeline.h"
-// v42c: 不静态 import AVAudioSession —— 那会让 dylib 链接出 AVFAudio.framework，
-// 在非越狱注入环境下 dyld 加载失败会导致抖音启动即退。改为运行时动态调用。
+// v42c: 不静态 import AVAudioSession —— 会链接出 AVFAudio.framework，
+// 非越狱注入时 dyld 加载失败会启动即退。改为运行时动态调用。
 #import <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define MONITOR_BYTES 8192   // 2048 stereo s16 frames = 42.7ms @48kHz
+#define MONITOR_BYTES 8192                    // 2048 stereo s16 frames = 42.7ms @48k
+#define PREROLL_BYTES (48000 * 2 * 2 / 2)     // 0.5s pre-roll before playback
+#define FADE_BYTES    480                     // ~5ms fade at silence seam
+#define PREROLL_MAX_MS 4000                   // give up waiting after 4s
 
 static void AMLog(const char *fmt, ...) {
     const char *home = getenv("HOME");
@@ -40,80 +47,59 @@ static void AMLog(const char *fmt, ...) {
     fclose(fp);
 }
 
-// Last successfully read block, used to bridge underruns without a click.
-static int16_t  g_lastBlock[MONITOR_BYTES / 2];
-static int      g_lastLen = 0;      // bytes currently in g_lastBlock
-static uint32_t g_underruns = 0;
-static uint32_t g_totalCB = 0;
+// Shared with the C callback (single monitor singleton).
+static volatile int      g_gen = 0;         // bumped on every start/stop; stale cb = no-op
+static volatile uint32_t g_underruns = 0;
+static volatile uint32_t g_totalCB = 0;
+
+// Fade a block from/to silence. dir=+1 fade-in, dir=-1 fade-out.
+static void fadePCM(uint8_t *dst, UInt32 nBytes, int dir) {
+    int16_t *s = (int16_t *)dst;
+    UInt32 frames = nBytes / 2;
+    for (UInt32 i = 0; i < frames; i++) {
+        float w = (float)i / (float)(frames > 1 ? frames - 1 : 1);
+        if (dir < 0) w = 1.0f - w;
+        s[i] = (int16_t)(s[i] * w);
+    }
+}
 
 static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBufferRef buf) {
-    (void)inUserData;
+    int gen = (int)(intptr_t)inUserData;
+    if (gen != g_gen) return;                 // stale generation: never enqueue
+
     UInt32 cap = buf->mAudioDataBytesCapacity;
     UInt32 got = (UInt32)[[AudioPipeline sharedPipeline] readMonitorPCM:buf->mAudioData
                                                                maxBytes:(int)cap];
     g_totalCB++;
 
-    if (got >= cap) {
-        // Normal case: whole buffer is fresh PCM. Remember it for underruns.
-        if (g_lastLen != (int)cap) g_lastLen = 0;
-        memcpy(g_lastBlock, buf->mAudioData, cap);
-        g_lastLen = (int)cap;
-    } else if (got > 0) {
-        // Partial: fade the tail of the fresh data into the head of the last
-        // good block, so the seam is continuous instead of a click-to-silence.
-        UInt32 fade = (cap - got < 256) ? (cap - got) : 256;  // fade length in bytes
-        fade -= (fade % 4);                                   // whole s16 frames
-        int16_t *d = (int16_t *)buf->mAudioData;
-        if (g_lastLen >= (int)fade && fade > 0) {
-            const int16_t *prev = g_lastBlock;
-            for (UInt32 i = 0; i < fade / 2; i++) {
-                float w = (float)i / (float)(fade / 2);
-                d[got / 2 + i] = (int16_t)((1.0f - w) * d[got / 2 + i] + w * prev[i]);
-            }
-            // Rest after the fade = continuation of last block.
-            UInt32 rest = cap - got - fade;
-            if (rest > 0) {
-                memcpy(d + (got + fade) / 2,
-                       prev + fade / 2,
-                       rest);
-            }
-            // Slide the remembered block forward (freshest 42ms).
-            memmove(g_lastBlock,
-                    (uint8_t *)g_lastBlock + rest,
-                    (size_t)(g_lastLen - (int)rest));
-            memcpy((uint8_t *)g_lastBlock + (g_lastLen - (int)rest),
-                   buf->mAudioData, rest);
-        } else {
-            // No history: first frames ever -> zero tail (one-time at startup).
-            memset((uint8_t *)buf->mAudioData + got, 0, cap - got);
-            memcpy(g_lastBlock, buf->mAudioData, cap);
-            g_lastLen = (int)cap;
-        }
+    if (got == 0) {
+        memset(buf->mAudioData, 0, cap);      // silence, no repeated-frame tone
         g_underruns++;
-    } else {
-        // Full underrun: repeat the last good block (no click). If we have no
-        // history yet, only then output true silence.
-        if (g_lastLen >= (int)cap) {
-            memcpy(buf->mAudioData, g_lastBlock, cap);
-        } else {
-            memset(buf->mAudioData, 0, cap);
-        }
+    } else if (got < cap) {
+        memset((uint8_t *)buf->mAudioData + got, 0, cap - got);
+        UInt32 fb = (cap - got < FADE_BYTES) ? (cap - got) : FADE_BYTES;
+        fb -= (fb % 4);
+        if (fb > 0) fadePCM((uint8_t *)buf->mAudioData + (got - fb), fb, -1);
         g_underruns++;
     }
+    // got == cap: full fresh buffer.
 
-    if (g_underruns && g_totalCB % 200 == 0) {
-        AMLog("MONITOR cb=%u under=%u lastLen=%d\n", g_totalCB, g_underruns, g_lastLen);
+    if (g_underruns && (g_totalCB % 300) == 0) {
+        AMLog("MONITOR cb=%u under=%u\n", g_totalCB, g_underruns);
     }
 
-    buf->mAudioDataByteSize = cap;   // always enqueue whole frames to keep cadence
+    if (gen != g_gen) return;                 // stop may have happened mid-read
     OSStatus st = AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
-    if (st != noErr) AMLog("MONITOR enqueue ERR=%d\n", (int)st);
+    if (st != noErr && st != kAudioQueueErr_EnqueueDuringReset) {
+        AMLog("MONITOR enqueue ERR=%d\n", (int)st);
+    }
 }
 
 @implementation AudioMonitor {
     AudioQueueRef _queue;
     AudioQueueBufferRef _buffers[8];
     BOOL _running;
+    BOOL _starting;
 }
 
 + (instancetype)sharedMonitor {
@@ -123,30 +109,59 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     return s;
 }
 
-- (BOOL)isRunning { return _running; }
+- (BOOL)isRunning { return _running || _starting; }
+
+// Configure AVAudioSession route on the MAIN thread (v42b rule).
+- (void)configureSpeakerRoute {
+    Class sessCls = NSClassFromString(@"AVAudioSession");
+    if (!sessCls) return;
+    id sess = [sessCls performSelector:@selector(sharedInstance)];
+    if (![sess respondsToSelector:@selector(overrideOutputAudioPort:error:)]) return;
+    NSMethodSignature *sig = [sess methodSignatureForSelector:@selector(overrideOutputAudioPort:error:)];
+    if (!sig) return;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setSelector:@selector(overrideOutputAudioPort:error:)];
+    [inv setTarget:sess];
+    NSUInteger port = 0;                      // AVAudioSessionPortOverrideSpeaker
+    NSError *err = nil;
+    [inv setArgument:&port atIndex:2];
+    [inv setArgument:&err atIndex:3];
+    [inv invoke];
+    if (err) AMLog("MONITOR speaker route ERR=%s\n", err.localizedDescription.UTF8String ?: "?");
+}
 
 - (void)start {
-    if (_running) return;
+    if (_running || _starting) return;
+    _starting = YES;
+    int gen = ++g_gen;
 
-    // v42c: 运行时动态调用 AVAudioSession，避免链接期依赖 AVFAudio.framework。
-    Class sessCls = NSClassFromString(@"AVAudioSession");
-    if (sessCls) {
-        id sess = [sessCls performSelector:@selector(sharedInstance)];
-        if ([sess respondsToSelector:@selector(overrideOutputAudioPort:error:)]) {
-            NSError *err = nil;
-            NSUInteger port = 0;   // AVAudioSessionPortOverrideSpeaker = 0
-            NSMethodSignature *sig = [sess methodSignatureForSelector:@selector(overrideOutputAudioPort:error:)];
-            if (sig) {
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                [inv setSelector:@selector(overrideOutputAudioPort:error:)];
-                [inv setTarget:sess];
-                [inv setArgument:&port atIndex:2];
-                [inv setArgument:&err atIndex:3];
-                [inv invoke];
-                if (err) AMLog("MONITOR speaker route ERR=%s\n", err.localizedDescription.UTF8String ?: "?");
+    [self configureSpeakerRoute];
+
+    // Fill the monitor ring but DO NOT start playback yet (pre-roll).
+    [[AudioPipeline sharedPipeline] setMonitorEnabled:YES];
+
+    __weak AudioMonitor *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            int waited = 0;
+            while (gen == g_gen && waited < PREROLL_MAX_MS) {
+                if ([[AudioPipeline sharedPipeline] monitorFillBytes] >= PREROLL_BYTES) break;
+                usleep(10000);                 // 10ms
+                waited += 10;
             }
+            if (gen != g_gen) return;          // stopped/changed while waiting
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AudioMonitor *s = weakSelf;
+                if (!s || gen != g_gen) return;
+                [s beginPlaybackWithGen:gen waitedMs:waited];
+            });
         }
-    }
+    });
+}
+
+// Called on main thread once the ring has enough data.
+- (void)beginPlaybackWithGen:(int)gen waitedMs:(int)waited {
+    if (gen != g_gen) return;
 
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
@@ -159,10 +174,11 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     asbd.mChannelsPerFrame = 2;
     asbd.mBitsPerChannel = 16;
 
-    OSStatus st = AudioQueueNewOutput(&asbd, AQOutputCallback, (__bridge void *)self,
+    OSStatus st = AudioQueueNewOutput(&asbd, AQOutputCallback, (void *)(intptr_t)gen,
                                       NULL, NULL, 0, &_queue);
     if (st != noErr || !_queue) {
         AMLog("MONITOR queue create ERR=%d\n", (int)st);
+        _starting = NO;
         return;
     }
     for (int i = 0; i < 8; i++) {
@@ -171,21 +187,29 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
             AMLog("MONITOR alloc buffer ERR=%d\n", (int)st);
             AudioQueueDispose(_queue, true);
             _queue = NULL;
+            _starting = NO;
             return;
         }
         memset(_buffers[i]->mAudioData, 0, MONITOR_BYTES);
         _buffers[i]->mAudioDataByteSize = MONITOR_BYTES;
         AudioQueueEnqueueBuffer(_queue, _buffers[i], 0, NULL);
     }
-    g_lastLen = 0; g_underruns = 0; g_totalCB = 0;
-    [[AudioPipeline sharedPipeline] setMonitorEnabled:YES];
+
+    g_underruns = 0;
+    g_totalCB = 0;
     st = AudioQueueStart(_queue, NULL);
     _running = (st == noErr);
-    AMLog("MONITOR start st=%d running=%d\n", (int)st, _running);
+    _starting = NO;
+    AMLog("MONITOR start st=%d running=%d preroll=%dms fill=%d\n",
+          (int)st, _running, waited,
+          [[AudioPipeline sharedPipeline] monitorFillBytes]);
     if (!_running) [self stop];
 }
 
 - (void)stop {
+    // Invalidate callbacks before disposing the queue (fixes -66632).
+    g_gen++;
+    _starting = NO;
     [[AudioPipeline sharedPipeline] setMonitorEnabled:NO];
     if (_queue) {
         AudioQueueStop(_queue, true);
@@ -193,9 +217,8 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
         _queue = NULL;
         memset(_buffers, 0, sizeof(_buffers));
     }
-    g_lastLen = 0;
     _running = NO;
-    AMLog("MONITOR stop\n");
+    AMLog("MONITOR stop gen=%d\n", g_gen);
 }
 
 - (void)dealloc {
