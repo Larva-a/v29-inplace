@@ -44,9 +44,9 @@ static void V28HookLog(const char *fmt, ...) {
 }
 
 // ---------------- Mode state (owned by PanelUI) ----------------
-// v38: mode + inner-record come from the self-drawn panel's shared flags in
+// v39: mode + inner-record come from the self-drawn panel's shared flags in
 // PanelUI.m. No force_obs.txt, no App-class hooking. Defaults match v37.
-#define ShouldInjectOBS() V38ShouldInjectVideo()
+#define ShouldInjectOBS() V39ShouldInjectVideo()
 
 // ---------------- Original IMP map (per class+selector) ----------------
 typedef struct { Class cls; SEL sel; IMP imp; } HookEntry;
@@ -163,30 +163,39 @@ static void V28CaptureOutput(id self, SEL _cmd, id output, CMSampleBufferRef sam
     g_hookCalls++;
     CMSampleBufferRef pass = sampleBuffer;  // may be replaced with OBS audio
 
-    if (sampleBuffer && ShouldInjectOBS()) {
+    // v39: picture source and audio source are INDEPENDENT.
+    //   picture: mode buttons (album/network/usb = OBS, camera = real camera)
+    //   audio:   inner-record switch (on = OBS PCM, off = real microphone)
+    // The old code gated BOTH branches behind ShouldInjectOBS(), which made the
+    // inner-record switch a no-op in camera mode. Now each branch decides for
+    // itself, and "off" simply lets the original mic buffer pass through.
+    if (sampleBuffer) {
         if (IsVideoOutput(output)) {
-            VideoPipeline *pipe = [VideoPipeline sharedPipeline];
-            CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (pb && [pipe copyLatestFrameIntoPixelBuffer:pb]) g_videoReplaced++;
-            if (g_videoReplaced <= 5 || g_videoReplaced % 150 == 0) {
-                V28HookLog("HOOK call=%d inplaced=%d decoded=%d state=%d useOBS=%d\n",
-                           g_hookCalls, g_videoReplaced, [pipe decodedFrameCount],
-                           [pipe rtspState], ShouldInjectOBS());
+            if (ShouldInjectOBS()) {
+                VideoPipeline *pipe = [VideoPipeline sharedPipeline];
+                CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+                if (pb && [pipe copyLatestFrameIntoPixelBuffer:pb]) g_videoReplaced++;
+                if (g_videoReplaced <= 5 || g_videoReplaced % 150 == 0) {
+                    V28HookLog("HOOK call=%d inplaced=%d decoded=%d state=%d useOBS=%d\n",
+                               g_hookCalls, g_videoReplaced, [pipe decodedFrameCount],
+                               [pipe rtspState], ShouldInjectOBS());
+                }
             }
         } else if (IsAudioOutput(output)) {
-            // Replace mic sample buffer with OBS PCM decoded from the same RTSP stream.
-            // v38: honour the panel's inner-record switch independently of video.
+            // Audio source decided ONLY by the inner-record switch, regardless of
+            // the picture mode. got==0 => original mic buffer passes through.
             AudioPipeline *ap = [AudioPipeline sharedPipeline];
             static int16_t pcm[8192];  // up to 2048 stereo frames per callback
-            int got = V38ShouldInjectAudio() ? [ap pullPCMInto:pcm maxBytes:(int)sizeof(pcm)] : 0;
+            int got = V39ShouldInjectAudio() ? [ap pullPCMInto:pcm maxBytes:(int)sizeof(pcm)] : 0;
             if (got > 0) {
                 int bytes = got - (got % 4);  // whole stereo s16 frames
                 CMSampleBufferRef sb = MakeAudioSampleBuffer(sampleBuffer, pcm, bytes, 2, 48000);
                 if (sb) { pass = sb; g_audioReplaced++; }
             }
-            if (g_audioReplaced <= 5 || g_audioReplaced % 300 == 0) {
-                V28HookLog("AUDIOHOOK call=%d replaced=%d got=%d aF=%d aP=%d\n",
-                           g_hookCalls, g_audioReplaced, got,
+            if (g_audioReplaced <= 5 || g_audioReplaced % 300 == 0 ||
+                (g_hookCalls % 600 == 0)) {
+                V28HookLog("AUDIOHOOK call=%d replaced=%d got=%d aOn=%d aF=%d aP=%d\n",
+                           g_hookCalls, g_audioReplaced, got, V39AudioEnabled(),
                            [ap decodedAudioFrames], [ap audioRTSPackets]);
             }
         }
@@ -259,8 +268,8 @@ static void InstallHooks(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    V28HookLog("=== v38 install begin mode=%d audio=%d ===\n",
-               V38Mode(), V38AudioEnabled());
+    V28HookLog("=== v39 install begin mode=%d audio=%d ===\n",
+               V39Mode(), V39AudioEnabled());
 
     @try {
         // STEP 1: video hook
@@ -300,7 +309,7 @@ static void InstallHooks(void) {
         // by the self-drawn panel (PanelUI.m) via shared C flags. No App-class
         // hooking (that crashed v33/v34).
         V28HookLog("STEP3 MODE via panel mode=%d audio=%d\n",
-                   V38Mode(), V38AudioEnabled());
+                   V39Mode(), V39AudioEnabled());
 
         // STEP 4: shared RTSP pipeline (video+audio on one connection)
         NSString *url = @"rtsp://192.168.0.107:8555/live/obs";
@@ -335,7 +344,7 @@ static void InstallHooks(void) {
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v38 wait AwemeCore ===\n");
+    V28HookLog("=== v39 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
