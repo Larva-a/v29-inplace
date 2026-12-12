@@ -201,7 +201,7 @@ static void V39SaveState(void) {
     _modeBtns[3] = [self button:@"摄像头"   frame:CGRectMake(x+(gw+gap)*3,   y, gw, gh) tag:3 action:@selector(onMode:)];
 
     y += gh + 8;
-    _audioBtn   = [self button:@"内录开" frame:CGRectMake(x,             y, gw, gh) tag:0 action:@selector(onAudio:)];
+    _audioBtn   = [self button:@"声音:OBS" frame:CGRectMake(x,             y, gw, gh) tag:0 action:@selector(onAudio:)];
     _rotateBtn  = [self button:@"旋转0°" frame:CGRectMake(x+(gw+gap),   y, gw, gh) tag:0 action:@selector(onRotate:)];
     _mirrorBtn  = [self button:@"镜像关" frame:CGRectMake(x+(gw+gap)*2, y, gw, gh) tag:0 action:@selector(onMirror:)];
     _replaceBtn = [self button:@"未替换" frame:CGRectMake(x+(gw+gap)*3, y, gw, gh) tag:0 action:@selector(onStatus:)];
