@@ -7,6 +7,7 @@
 //
 
 #import "VideoPipeline.h"
+#import "AudioPipeline.h"
 
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -107,6 +108,7 @@ static NSString *headerSession(const char *hdr) {
 
 @interface SDPInfo : NSObject
 @property (nonatomic, copy) NSString *videoControl;
+@property (nonatomic, copy) NSString *audioControl;
 @property (nonatomic, strong) NSData *sps;
 @property (nonatomic, strong) NSData *pps;
 @end
@@ -117,33 +119,40 @@ static SDPInfo *parseSDP(NSString *sdp) {
     SDPInfo *info = [SDPInfo new];
     NSArray *lines = [sdp componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     BOOL inVideo = NO;
+    BOOL inAudio = NO;
     for (NSString *raw in lines) {
         NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if ([line hasPrefix:@"m="]) {
-            // New media section. Video only.
+            // New media section. Track video and audio separately.
             NSArray *parts = [[line substringFromIndex:2] componentsSeparatedByString:@" "];
             inVideo = (parts.count > 0 && [parts[0] isEqualToString:@"video"]);
+            inAudio = (parts.count > 0 && [parts[0] isEqualToString:@"audio"]);
             continue;
         }
-        if (!inVideo) continue;
-
-        if ([line hasPrefix:@"a=control:"]) {
-            NSString *c = [line substringFromIndex:strlen("a=control:")];
-            if (c.length > 0) info.videoControl = c;
-        } else if ([line hasPrefix:@"a=fmtp:"]) {
-            NSRange r = [line rangeOfString:@"sprop-parameter-sets="];
-            if (r.location != NSNotFound) {
-                NSString *tail = [line substringFromIndex:r.location + r.length];
-                NSArray *setParts = [tail componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \t\r\n"]];
-                NSMutableArray *decoded = [NSMutableArray array];
-                for (NSString *b64 in setParts) {
-                    if (b64.length == 0) continue;
-                    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
-                    if (d && d.length > 1) [decoded addObject:d];
-                    if (decoded.count >= 2) break;
+        if (inVideo) {
+            if ([line hasPrefix:@"a=control:"]) {
+                NSString *c = [line substringFromIndex:strlen("a=control:")];
+                if (c.length > 0) info.videoControl = c;
+            } else if ([line hasPrefix:@"a=fmtp:"]) {
+                NSRange r = [line rangeOfString:@"sprop-parameter-sets="];
+                if (r.location != NSNotFound) {
+                    NSString *tail = [line substringFromIndex:r.location + r.length];
+                    NSArray *setParts = [tail componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \t\r\n"]];
+                    NSMutableArray *decoded = [NSMutableArray array];
+                    for (NSString *b64 in setParts) {
+                        if (b64.length == 0) continue;
+                        NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                        if (d && d.length > 1) [decoded addObject:d];
+                        if (decoded.count >= 2) break;
+                    }
+                    if (decoded.count >= 1) info.sps = decoded[0];
+                    if (decoded.count >= 2) info.pps = decoded[1];
                 }
-                if (decoded.count >= 1) info.sps = decoded[0];
-                if (decoded.count >= 2) info.pps = decoded[1];
+            }
+        } else if (inAudio) {
+            if ([line hasPrefix:@"a=control:"]) {
+                NSString *c = [line substringFromIndex:strlen("a=control:")];
+                if (c.length > 0) info.audioControl = c;
             }
         }
     }
@@ -419,6 +428,34 @@ static void *RTSPThreadEntry(void *arg) {
     free(hdr);
     if (!session) { _lastError = @"no_session"; close(fd); return; }
 
+    // SETUP (audio track, interleaved 2-3) - same RTSP session, TCP channel.
+    // Audio decode feeds the microphone hook so A/V share one stream+clock.
+    if (sdp.audioControl) {
+        NSString *aURL = sdp.audioControl;
+        if ([aURL hasPrefix:@"rtsp://"]) {
+            // absolute
+        } else {
+            if ([aURL hasPrefix:@"/"]) {
+                aURL = [NSString stringWithFormat:@"rtsp://%@:%d%@", host, port, aURL];
+            } else {
+                aURL = [NSString stringWithFormat:@"%@/%@", url, aURL];
+            }
+        }
+        NSString *aHdr = [NSString stringWithFormat:
+            @"Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\nSession: %@\r\n", session];
+        [self sendRequest:fd method:@"SETUP" url:aURL headers:aHdr cseq:cseq++];
+        hdr = readRTSPHeader(fd, &used, 65536);
+        if (hdr) {
+            V28Log("RTSP AUDIO SETUP resp len=%d (ok)\n", used);
+            free(hdr);
+        } else {
+            V28Log("RTSP AUDIO SETUP no response - continuing video-only\n");
+        }
+        [[AudioPipeline sharedPipeline] resetAudio];
+    } else {
+        V28Log("RTSP SDP has no audio track\n");
+    }
+
     // PLAY
     NSString *playHdr = [NSString stringWithFormat:@"Session: %@\r\n", session];
     [self sendRequest:fd method:@"PLAY" url:url headers:playHdr cseq:cseq++];
@@ -451,6 +488,9 @@ static void *RTSPThreadEntry(void *arg) {
 
         if (channel == 0) {
             [self handleRTPPacket:pkt length:pktLen];
+        } else if (channel == 2) {
+            // Audio track (AAC-HBR) -> PCM ring for the mic hook.
+            [[AudioPipeline sharedPipeline] handleRTPPacket:pkt length:pktLen];
         }
         free(pkt);
 
