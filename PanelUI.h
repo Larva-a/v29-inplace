@@ -8,6 +8,12 @@
 
 #import <Foundation/Foundation.h>
 
+// These are plain C functions. PanelUI.m is compiled as Objective-C (C linkage)
+// while Tweak.xm is Objective-C++ (would C++-mangle them), so force C linkage.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // mode: 0 = real camera + real mic, 1 = OBS video (+ OBS audio when enabled)
 int  V38Mode(void);
 void V38SetMode(int m);
@@ -18,6 +24,10 @@ void V38SetAudioEnabled(BOOL on);
 
 BOOL V38ShouldInjectVideo(void);
 BOOL V38ShouldInjectAudio(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 @interface PanelUI : NSObject
 // Idempotent. Schedules panel creation on the main queue once the app has a key window.
