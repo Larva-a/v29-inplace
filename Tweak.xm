@@ -344,13 +344,15 @@ static void InstallHooks(void) {
             } else V41Log("STEP2 AUDIO setDelegate method missing\n");
         } else V41Log("STEP2 AUDIO AVCaptureAudioDataOutput not found\n");
 
-        // STEP 3: shared RTSP session (video ch0 + audio ch2, one connection).
-        [[V41Core shared] start];
-        V41Log("STEP3 session started url=%s\n", [[[V41Core shared] resolveURL] UTF8String]);
-
-        // STEP 4: self-drawn floating panel (pure UIKit).
+        // STEP 3: self-drawn floating panel (pure UIKit). Installing first
+        // loads the saved source/inner-record state before the session starts.
         [PanelUI install];
-        V41Log("STEP4 panel install dispatched\n");
+        V41Log("STEP3 panel install dispatched source=%d inner=%d\n",
+               V41Source(), V41InnerRecord());
+
+        // STEP 4: shared source session (RTSP network or USB MPEG-TS listen).
+        [[V41Core shared] start];
+        V41Log("STEP4 session started url=%s\n", [[[V41Core shared] resolveURL] UTF8String]);
     } @catch (NSException *e) {
         V41Log("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
     }
