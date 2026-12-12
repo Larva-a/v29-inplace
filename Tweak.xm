@@ -88,11 +88,12 @@ static IMP FindOriginal(Class cls, SEL sel) {
     return NULL;
 }
 
-// ---------------- Video hook ----------------
+// ---------------- captureOutput hook (video in-place + audio replace) ----------------
 typedef void (*CaptureOutputIMP)(id self, SEL _cmd, id output, CMSampleBufferRef sb, id connection);
 static IMP g_origVideoIMP = NULL;
 static int g_hookCalls = 0;
 static int g_videoReplaced = 0;
+static int g_audioReplaced = 0;
 
 static BOOL IsVideoOutput(id output) {
     if (output == nil) return NO;
@@ -103,49 +104,161 @@ static BOOL IsVideoOutput(id output) {
     return NO;
 }
 
-static void V28CaptureOutput(id self, SEL _cmd, id output, CMSampleBufferRef sampleBuffer, id connection) {
-    g_hookCalls++;
-    if (IsVideoOutput(output) && sampleBuffer && ShouldInjectOBS()) {
-        VideoPipeline *pipe = [VideoPipeline sharedPipeline];
-        CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
-        if (pb && [pipe copyLatestFrameIntoPixelBuffer:pb]) g_videoReplaced++;
-        if (g_videoReplaced <= 5 || g_videoReplaced % 150 == 0) {
-            V28HookLog("HOOK call=%d inplaced=%d decoded=%d state=%d useOBS=%d\n",
-                       g_hookCalls, g_videoReplaced, [pipe decodedFrameCount],
-                       [pipe rtspState], ShouldInjectOBS());
-        }
-    }
-    if (g_origVideoIMP) {
-        ((CaptureOutputIMP)g_origVideoIMP)(self, _cmd, output, sampleBuffer, connection);
-    }
+static BOOL IsAudioOutput(id output) {
+    if (output == nil) return NO;
+    Class audioCls = [AVCaptureAudioDataOutput class];
+    if (audioCls && [output isKindOfClass:audioCls]) return YES;
+    const char *name = object_getClassName(output);
+    if (name && strstr(name, "AVCaptureAudioDataOutput") != NULL) return YES;
+    return NO;
 }
 
-// ---------------- Audio hook ----------------
-// v24 type encoding: v64@0:8^v16I24i28q32I40I44^v48^v56
-typedef void (*PullMicIMP)(id self, SEL _cmd, void *buf, uint32_t size,
-                           int rate, int64_t ts, uint32_t ch, uint32_t frames,
-                           void *p7, void *p8);
+// Build an audio CMSampleBuffer from interleaved s16 PCM, reusing the original
+// buffer's format description and timing so A/V clock stays aligned.
+static CMSampleBufferRef MakeAudioSampleBuffer(CMSampleBufferRef orig,
+                                               const void *pcm, int bytes,
+                                               int channels, double rate) {
+    if (!orig || !pcm || bytes <= 0) return NULL;
 
-static void V33PullMic(id self, SEL _cmd, void *buf, uint32_t size,
-                       int rate, int64_t ts, uint32_t ch, uint32_t frames,
-                       void *p7, void *p8) {
-    static int callN = 0;
-    IMP orig = FindOriginal(object_getClass(self), _cmd);
-    if (orig) ((PullMicIMP)orig)(self, _cmd, buf, size, rate, ts, ch, frames, p7, p8);
+    // Build our OWN s16 interleaved format description (do not trust the mic
+    // buffer's format — it may be float32 or mono). This matches the v24
+    // approach: s16 interleaved, rate/ch from the source.
+    AudioStreamBasicDescription asbd;
+    memset(&asbd, 0, sizeof(asbd));
+    asbd.mSampleRate = rate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    asbd.mBytesPerPacket = (UInt32)(channels * 2);
+    asbd.mFramesPerPacket = 1;
+    asbd.mBytesPerFrame = (UInt32)(channels * 2);
+    asbd.mChannelsPerFrame = (UInt32)channels;
+    asbd.mBitsPerChannel = 16;
 
-    if (ShouldInjectOBS() && buf && size > 0) {
-        AudioPipeline *ap = [AudioPipeline sharedPipeline];
-        int got = [ap pullPCMInto:buf maxBytes:(int)size];
-        if (got < (int)size) memset((uint8_t *)buf + got, 0, (size_t)size - (size_t)got);
-        if (++callN <= 5 || callN % 300 == 0) {
-            V28HookLog("PULLMIC call=%d INJECT size=%u rate=%d ch=%u frames=%u got=%d aF=%d aP=%d ts=%llu\n",
-                       callN, size, rate, ch, frames, got,
-                       [ap decodedAudioFrames], [ap audioRTSPackets],
-                       (unsigned long long)[ap lastAudioRTPTS]);
+    CMFormatDescriptionRef fmt = NULL;
+    OSStatus st = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0, NULL,
+                                                  0, NULL, NULL, &fmt);
+    if (st != noErr || !fmt) return NULL;
+
+    size_t ablsz = offsetof(AudioBufferList, mBuffers[1]) + sizeof(AudioBuffer);
+    AudioBufferList *abl = (AudioBufferList *)calloc(1, ablsz);
+    abl->mNumberBuffers = 1;
+    abl->mBuffers[0].mNumberChannels = (UInt32)channels;
+    abl->mBuffers[0].mDataByteSize = (UInt32)bytes;
+    abl->mBuffers[0].mData = (void *)pcm;
+
+    CMItemCount numSamples = (CMItemCount)(bytes / (channels * 2));
+    CMSampleBufferRef sbuf = NULL;
+    st = CMSampleBufferCreate(kCFAllocatorDefault, NULL, false, NULL, NULL,
+                              fmt, numSamples, 0, NULL, 0, NULL, &sbuf);
+    CFRelease(fmt);
+    if (st == noErr && sbuf) {
+        st = CMSampleBufferSetDataBufferFromAudioBufferList(sbuf, kCFAllocatorDefault,
+                                                            kCFAllocatorDefault, 0, abl);
+        if (st != noErr) { CFRelease(sbuf); sbuf = NULL; }
+    }
+    free(abl);
+
+    // Keep the original mic buffer's timing so audio stays on the same capture
+    // clock as video (both follow Douyin's sample-buffer timeline -> in sync).
+    if (sbuf) {
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(orig);
+        CMTime dts = CMSampleBufferGetDecodeTimeStamp(orig);
+        CMTime dur = CMSampleBufferGetDuration(orig);
+        if (CMTIME_IS_INVALID(dur) && numSamples > 0 && rate > 0) {
+            dur = CMTimeMakeWithSeconds((double)numSamples / rate, 1000000);
         }
-    } else if (++callN <= 5 || callN % 500 == 0) {
-        V28HookLog("PULLMIC call=%d PASS(real mic) size=%u rate=%d ch=%u useOBS=%d\n",
-                   callN, size, rate, ch, ShouldInjectOBS());
+        CMSampleTimingInfo ti;
+        ti.duration = dur;
+        ti.presentationTimeStamp = pts;
+        ti.decodeTimeStamp = dts;
+        CMSampleBufferRef timed = NULL;
+        if (CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sbuf, 1, &ti, &timed) == noErr) {
+            CFRelease(sbuf);
+            sbuf = timed;
+        }
+    }
+    return sbuf;
+}
+
+static void V28CaptureOutput(id self, SEL _cmd, id output, CMSampleBufferRef sampleBuffer, id connection) {
+    g_hookCalls++;
+    CMSampleBufferRef pass = sampleBuffer;  // may be replaced with OBS audio
+
+    if (sampleBuffer && ShouldInjectOBS()) {
+        if (IsVideoOutput(output)) {
+            VideoPipeline *pipe = [VideoPipeline sharedPipeline];
+            CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+            if (pb && [pipe copyLatestFrameIntoPixelBuffer:pb]) g_videoReplaced++;
+            if (g_videoReplaced <= 5 || g_videoReplaced % 150 == 0) {
+                V28HookLog("HOOK call=%d inplaced=%d decoded=%d state=%d useOBS=%d\n",
+                           g_hookCalls, g_videoReplaced, [pipe decodedFrameCount],
+                           [pipe rtspState], ShouldInjectOBS());
+            }
+        } else if (IsAudioOutput(output)) {
+            // Replace mic sample buffer with OBS PCM decoded from the same RTSP stream.
+            AudioPipeline *ap = [AudioPipeline sharedPipeline];
+            static int16_t pcm[8192];  // up to 2048 stereo frames per callback
+            int got = [ap pullPCMInto:pcm maxBytes:(int)sizeof(pcm)];
+            if (got > 0) {
+                int bytes = got - (got % 4);  // whole stereo s16 frames
+                CMSampleBufferRef sb = MakeAudioSampleBuffer(sampleBuffer, pcm, bytes, 2, 48000);
+                if (sb) { pass = sb; g_audioReplaced++; }
+            }
+            if (g_audioReplaced <= 5 || g_audioReplaced % 300 == 0) {
+                V28HookLog("AUDIOHOOK call=%d replaced=%d got=%d aF=%d aP=%d\n",
+                           g_hookCalls, g_audioReplaced, got,
+                           [ap decodedAudioFrames], [ap audioRTSPackets]);
+            }
+        }
+    }
+
+    // Find the correct original IMP for this receiver's class (video kit or
+    // audio delegate). Fall back to the video-kit original.
+    IMP orig = FindOriginal([self class], _cmd);
+    if (!orig && IsVideoOutput(output)) orig = g_origVideoIMP;
+    if (orig) {
+        ((CaptureOutputIMP)orig)(self, _cmd, output, pass, connection);
+    }
+    if (pass != sampleBuffer && pass) CFRelease(pass);
+}
+
+// ---------------- Audio delegate hook ----------------
+// v37: v24's real audio path is AVCaptureAudioDataOutput + its sampleBuffer
+// delegate's captureOutput:didOutputSampleBuffer:fromConnection:. The old
+// pullMicAudio hook never fired (0 callbacks). We hook setSampleBufferDelegate
+// on AVCaptureAudioDataOutput; when the app sets its audio delegate we install
+// V28CaptureOutput on that delegate's class, which replaces mic buffers with
+// OBS PCM (see the audio branch in V28CaptureOutput).
+
+typedef void (*SetAudioDelegateIMP)(id self, SEL _cmd, id delegate, dispatch_queue_t queue);
+static IMP g_origSetAudioDelegate = NULL;
+static int g_audioDelegateHooked = 0;
+
+static void InstallCaptureOutputOnDelegate(id delegate) {
+    if (!delegate || g_audioDelegateHooked) return;
+    Class cls = [delegate class];
+    if (!cls) return;
+    SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) { V28HookLog("AUDIO delegate %s has no captureOutput (may be inherited)\n", class_getName(cls)); return; }
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == (IMP)V28CaptureOutput) return;
+    if (g_hookCount < MAX_HOOK) {
+        g_hooks[g_hookCount].cls = cls;
+        g_hooks[g_hookCount].sel = sel;
+        g_hooks[g_hookCount].imp = orig;
+        g_hookCount++;
+    }
+    const char *type = method_getTypeEncoding(m);
+    method_setImplementation(m, (IMP)V28CaptureOutput);
+    g_audioDelegateHooked = 1;
+    V28HookLog("AUDIO delegate hooked class=%s orig=%p\n", class_getName(cls), orig);
+}
+
+static void HookedSetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    InstallCaptureOutputOnDelegate(delegate);
+    if (g_origSetAudioDelegate) {
+        ((SetAudioDelegateIMP)g_origSetAudioDelegate)(self, _cmd, delegate, queue);
     }
 }
 
@@ -182,35 +295,14 @@ static int ImageLoaded(const char *needle) {
     return 0;
 }
 
-// v35 FIX: NEVER enumerate the whole class list. objc_getClassList +
-// class_getInstanceMethod over every class corrupted the runtime / triggered
-// +resolveInstanceMethod on dynamic (Swift/KVO) classes and crashed at launch.
-// Instead hook a small WHITELIST of known audio host classes by direct lookup.
-// If none match, audio injection is simply skipped (app still opens).
-static int HookExactClass(const char *className, SEL sel, IMP newImp) {
-    Class cls = objc_getClass(className);
-    if (!cls) { V28HookLog("AUDIO class not found: %s\n", className); return 0; }
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { V28HookLog("AUDIO method missing on %s\n", className); return 0; }
-    IMP orig = method_getImplementation(m);
-    if (!orig || orig == newImp) return 0;
-    if (g_hookCount < MAX_HOOK) {
-        g_hooks[g_hookCount].cls = cls;
-        g_hooks[g_hookCount].sel = sel;
-        g_hooks[g_hookCount].imp = orig;
-        g_hookCount++;
-    }
-    IMP prev = method_setImplementation(m, newImp);
-    V28HookLog("AUDIO hooked %s prev=%p\n", className, prev);
-    return 1;
-}
-
+// NEVER enumerate the whole class list — that crashed at launch (v34).
+// All hooks use precise objc_getClass() lookups only.
 static void InstallHooks(void) {
     static int done = 0;
     if (done) return;
     done = 1;
     g_forceMode = ReadForceMode();
-    V28HookLog("=== v36 install begin forceMode=%d ===\n", g_forceMode);
+    V28HookLog("=== v37 install begin forceMode=%d ===\n", g_forceMode);
 
     @try {
         // STEP 1: video hook
@@ -228,17 +320,23 @@ static void InstallHooks(void) {
             } else V28HookLog("STEP1 VIDEO method missing\n");
         } else V28HookLog("STEP1 VIDEO IESMMCaptureKit not found\n");
 
-        // STEP 2: audio hook on known host classes only (no global traversal)
-        SEL pullSel = sel_registerName("pullMicAudio:size:sampleRate:timeStamp:mNumberChannels:numberOfFrames:processedData:earMonitorData:");
-        const char *hosts[] = {
-            "IESLiveAnchorPFMicrophoneHandler",
-            "LiveStreamAudioCapture",
-            "LiveStreamAudio",
-            "ATSAudioOfIESLiveAudioCapturePipeline",
-        };
-        int ac = 0;
-        for (int i = 0; i < 4; i++) ac += HookExactClass(hosts[i], pullSel, (IMP)V33PullMic);
-        V28HookLog("STEP2 AUDIO exact hooks=%d map=%d\n", ac, g_hookCount);
+        // STEP 2: audio delegate hook. Hook AVCaptureAudioDataOutput's
+        // setSampleBufferDelegate:queue: so when the app installs its audio
+        // delegate we can swizzle that delegate's captureOutput. Precise class
+        // lookup only (no global traversal -> no launch crash).
+        Class acls = objc_getClass("AVCaptureAudioDataOutput");
+        if (acls) {
+            SEL asel = sel_registerName("setSampleBufferDelegate:queue:");
+            Method am = class_getInstanceMethod(acls, asel);
+            if (am) {
+                const char *atype = method_getTypeEncoding(am);
+                IMP aorig = method_getImplementation(am);
+                IMP arep = class_replaceMethod(acls, asel, (IMP)HookedSetAudioDelegate, atype);
+                if (arep && arep != (IMP)HookedSetAudioDelegate) aorig = arep;
+                g_origSetAudioDelegate = aorig;
+                V28HookLog("STEP2 AUDIO setDelegate hooked cls=%s orig=%p\n", class_getName(acls), aorig);
+            } else V28HookLog("STEP2 AUDIO setDelegate method missing\n");
+        } else V28HookLog("STEP2 AUDIO AVCaptureAudioDataOutput not found\n");
 
         // STEP 3: mode setter hooks DISABLED in v34.
         // Global-swizzling generic names like setRealCameraEnabled: can match
@@ -275,7 +373,7 @@ static void InstallHooks(void) {
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v36 wait AwemeCore ===\n");
+    V28HookLog("=== v37 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
