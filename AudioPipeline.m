@@ -283,7 +283,7 @@ static void BuildADTS(uint8_t h[7], int payloadLen) {
 }
 
 static void DecodeAU(AudioCtx *c, const uint8_t *au, size_t auLen, uint64_t rtpTS) {
-    if (!c->stream || auLen == 0 || auLen > 8192) return;
+    if (!c || !c->stream || !au || auLen == 0 || auLen > 8192) return;
     c->lastTS = rtpTS;
     // First AU's RTP ts anchors the PLAY axis. Decoded PCM is appended to the
     // ring in AU order, so the first bytes played correspond to this ts.
@@ -498,7 +498,9 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
 }
 
 - (void)feedAACAccessUnit:(const uint8_t *)au length:(size_t)len rtpTS:(uint64_t)ts {
-    DecodeAU(gCtx, au, len, ts);
+    AudioCtx *c = gCtx;
+    if (!c || !c->stream) return;   // v42b: USB 路径下解码器尚未就绪时直接丢弃
+    DecodeAU(c, au, len, ts);
 }
 
 - (uint64_t)lastAudioRTPTS { return gCtx ? gCtx->lastTS : 0; }
