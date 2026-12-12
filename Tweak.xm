@@ -1,6 +1,6 @@
 //
 //  Tweak.xm
-//  v34 unified - ONE RTSP stream, ONE clock, audio+video+mode switching.
+//  v35 unified - ONE RTSP stream, ONE clock, audio+video+mode switching.
 //  v34 FIX: startup crash. v33's HookAllForSEL used a single global "outFirst"
 //  original IMP but replaced the method on EVERY class owning the selector;
 //  the 2nd+ class then called the 1st class's IMP with a wrong self -> crash
@@ -182,40 +182,27 @@ static int ImageLoaded(const char *needle) {
     return 0;
 }
 
-// Hook every class that OWNS an implementation of `sel`, recording each
-// original IMP together with (class, selector). No shared single original.
-static int HookAllForSEL(SEL sel, IMP newImp) {
-    int hooked = 0;
-    int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return 0;
-    Class *list = (Class *)calloc((size_t)n, sizeof(Class));
-    objc_getClassList(list, n);
-    for (int i = 0; i < n; i++) {
-        Class cls = list[i];
-        const char *nm = class_getName(cls);
-        if (nm && strncmp(nm, "NSKVONotifying_", 15) == 0) continue;
-        Method m = class_getInstanceMethod(cls, sel);
-        if (!m) continue;
-        IMP orig = method_getImplementation(m);
-        if (!orig || orig == newImp) continue;
-        // Skip classes that merely inherit the method (not owners).
-        Class sup = class_getSuperclass(cls);
-        if (sup) {
-            Method sm = class_getInstanceMethod(sup, sel);
-            if (sm && method_getImplementation(sm) == orig) continue;
-        }
-        if (g_hookCount < MAX_HOOK) {
-            g_hooks[g_hookCount].cls = cls;
-            g_hooks[g_hookCount].sel = sel;
-            g_hooks[g_hookCount].imp = orig;
-            g_hookCount++;
-        }
-        const char *type = method_getTypeEncoding(m);
-        IMP replaced = class_replaceMethod(cls, sel, newImp, type ? type : "v@:");
-        if (replaced == orig) hooked++;
+// v35 FIX: NEVER enumerate the whole class list. objc_getClassList +
+// class_getInstanceMethod over every class corrupted the runtime / triggered
+// +resolveInstanceMethod on dynamic (Swift/KVO) classes and crashed at launch.
+// Instead hook a small WHITELIST of known audio host classes by direct lookup.
+// If none match, audio injection is simply skipped (app still opens).
+static int HookExactClass(const char *className, SEL sel, IMP newImp) {
+    Class cls = objc_getClass(className);
+    if (!cls) { V28HookLog("AUDIO class not found: %s\n", className); return 0; }
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) { V28HookLog("AUDIO method missing on %s\n", className); return 0; }
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == newImp) return 0;
+    if (g_hookCount < MAX_HOOK) {
+        g_hooks[g_hookCount].cls = cls;
+        g_hooks[g_hookCount].sel = sel;
+        g_hooks[g_hookCount].imp = orig;
+        g_hookCount++;
     }
-    free(list);
-    return hooked;
+    IMP prev = method_setImplementation(m, newImp);
+    V28HookLog("AUDIO hooked %s prev=%p\n", className, prev);
+    return 1;
 }
 
 static void InstallHooks(void) {
@@ -223,7 +210,7 @@ static void InstallHooks(void) {
     if (done) return;
     done = 1;
     g_forceMode = ReadForceMode();
-    V28HookLog("=== v34 install begin forceMode=%d ===\n", g_forceMode);
+    V28HookLog("=== v35 install begin forceMode=%d ===\n", g_forceMode);
 
     @try {
         // STEP 1: video hook
@@ -241,10 +228,17 @@ static void InstallHooks(void) {
             } else V28HookLog("STEP1 VIDEO method missing\n");
         } else V28HookLog("STEP1 VIDEO IESMMCaptureKit not found\n");
 
-        // STEP 2: audio hook on all pullMicAudio hosts
+        // STEP 2: audio hook on known host classes only (no global traversal)
         SEL pullSel = sel_registerName("pullMicAudio:size:sampleRate:timeStamp:mNumberChannels:numberOfFrames:processedData:earMonitorData:");
-        int ac = HookAllForSEL(pullSel, (IMP)V33PullMic);
-        V28HookLog("STEP2 AUDIO hooks=%d map=%d\n", ac, g_hookCount);
+        const char *hosts[] = {
+            "IESLiveAnchorPFMicrophoneHandler",
+            "LiveStreamAudioCapture",
+            "LiveStreamAudio",
+            "ATSAudioOfIESLiveAudioCapturePipeline",
+        };
+        int ac = 0;
+        for (int i = 0; i < 4; i++) ac += HookExactClass(hosts[i], pullSel, (IMP)V33PullMic);
+        V28HookLog("STEP2 AUDIO exact hooks=%d map=%d\n", ac, g_hookCount);
 
         // STEP 3: mode setter hooks DISABLED in v34.
         // Global-swizzling generic names like setRealCameraEnabled: can match
@@ -281,7 +275,7 @@ static void InstallHooks(void) {
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v34 wait AwemeCore ===\n");
+    V28HookLog("=== v35 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
