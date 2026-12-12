@@ -13,11 +13,15 @@
 #import "VideoPipeline.h"
 #import "AudioPipeline.h"
 #import "AudioBus.h"
+#import "AudioMonitor.h"
+#import "V41Core.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 // ---- shared state (main thread writes, capture threads read) ----
 static volatile int g_mode        = 1;   // 1 = OBS replace, 0 = real camera
+static volatile int g_source      = 1;   // 1 network, 2 USB direct, 3 camera
+static volatile int g_innerRecord = 1;   // 1 = inject only, 0 = also play on speaker
 static volatile int g_audioPolicy = 1;   // 0 real mic, 1 OBS, 2 OBS+echo guard
 static volatile int g_rotate  = 0;   // 0/90/180/270 (visual state)
 static volatile int g_mirror  = 0;   // 0 off / 1 on (visual state)
@@ -30,6 +34,17 @@ static void V41SaveState(void);   // forward decl (used by V41SetAudioPolicy)
 int  V41Mode(void)                  { return g_mode; }
 void V41SetMode(int m)              { g_mode = (m == 0) ? 0 : 1; }
 BOOL V41ShouldInjectVideo(void)     { return g_mode == 1; }
+
+int  V41Source(void)                { return g_source; }
+void V41SetSource(int s)            { g_source = (s < 0 || s > 3) ? 1 : s;
+                                      g_mode = (g_source == 3) ? 0 : 1; }
+BOOL V41InnerRecord(void)           { return g_innerRecord ? YES : NO; }
+void V41SetInnerRecord(BOOL on) {
+    g_innerRecord = on ? 1 : 0;
+    if (on) [[AudioMonitor sharedMonitor] stop];
+    else [[AudioMonitor sharedMonitor] start];
+    V41SaveState();
+}
 int  V41AudioPolicyValue(void)      { return g_audioPolicy; }
 BOOL V41AudioEnabled(void)          { return g_audioPolicy != 0; }
 BOOL V41ShouldInjectAudio(void)     { return g_audioPolicy != 0; }
@@ -55,7 +70,7 @@ static void V41LoadState(void) {
     NSString *s = [NSString stringWithContentsOfFile:V41StatePath()
                                             encoding:NSUTF8StringEncoding error:nil];
     NSArray *p = [s componentsSeparatedByString:@" "];
-    if (p.count >= 7) {
+    if (p.count >= 9) {
         g_mode        = [p[0] intValue] ? 1 : 0;
         g_audioPolicy = [p[1] intValue];   // 0 real / 1 OBS / 2 OBS+echo guard
         if (g_audioPolicy < 0 || g_audioPolicy > 2) g_audioPolicy = 1;
@@ -64,6 +79,20 @@ static void V41LoadState(void) {
         g_noise   = [p[4] intValue];
         g_jitter  = [p[5] intValue];
         g_abnoise = [p[6] intValue];
+        g_source  = [p[7] intValue];
+        if (g_source < 1 || g_source > 3) g_source = 1;
+        g_innerRecord = [p[8] intValue] ? 1 : 0;
+    } else if (p.count >= 7) {
+        // v41 state: keep old settings, default to the new network source.
+        g_mode        = [p[0] intValue] ? 1 : 0;
+        g_audioPolicy = [p[1] intValue];
+        if (g_audioPolicy < 0 || g_audioPolicy > 2) g_audioPolicy = 1;
+        g_rotate  = [p[2] intValue];
+        g_mirror  = [p[3] intValue] ? 1 : 0;
+        g_noise   = [p[4] intValue];
+        g_jitter  = [p[5] intValue];
+        g_abnoise = [p[6] intValue];
+        g_source = (g_mode == 0) ? 3 : 1;
     } else {
         // Back-compat: v37 forced mode via Documents/force_obs.txt
         NSString *f = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/force_obs.txt"];
@@ -74,8 +103,9 @@ static void V41LoadState(void) {
 }
 
 static void V41SaveState(void) {
-    NSString *s = [NSString stringWithFormat:@"%d %d %d %d %d %d %d",
-                   g_mode, g_audioPolicy, g_rotate, g_mirror, g_noise, g_jitter, g_abnoise];
+    NSString *s = [NSString stringWithFormat:@"%d %d %d %d %d %d %d %d %d",
+                   g_mode, g_audioPolicy, g_rotate, g_mirror, g_noise, g_jitter, g_abnoise,
+                   g_source, g_innerRecord];
     [s writeToFile:V41StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -91,6 +121,7 @@ static void V41SaveState(void) {
     UIView     *_bar;
     UILabel    *_status;
     UIButton   *_modeBtns[4];   // album, network, usb, camera
+    UIButton   *_innerBtn;
     UIButton   *_audioBtn;
     UIButton   *_replaceBtn;
     UIButton   *_rotateBtn;
@@ -120,6 +151,7 @@ static void V41SaveState(void) {
 }
 
 - (void)install {
+    if (!g_innerRecord) [[AudioMonitor sharedMonitor] start];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self tryBuild];
     });
@@ -216,14 +248,15 @@ static void V41SaveState(void) {
     _modeBtns[3] = [self button:@"摄像头"   frame:CGRectMake(x+(gw+gap)*3,   y, gw, gh) tag:3 action:@selector(onMode:)];
 
     y += gh + 8;
-    _audioBtn   = [self button:@"声音:OBS" frame:CGRectMake(x,             y, gw, gh) tag:0 action:@selector(onAudio:)];
-    _rotateBtn  = [self button:@"旋转0°" frame:CGRectMake(x+(gw+gap),   y, gw, gh) tag:0 action:@selector(onRotate:)];
-    _mirrorBtn  = [self button:@"镜像关" frame:CGRectMake(x+(gw+gap)*2, y, gw, gh) tag:0 action:@selector(onMirror:)];
-    _replaceBtn = [self button:@"未替换" frame:CGRectMake(x+(gw+gap)*3, y, gw, gh) tag:0 action:@selector(onStatus:)];
+    _innerBtn   = [self button:@"内录开" frame:CGRectMake(x,             y, gw, gh) tag:0 action:@selector(onInner:)];
+    _audioBtn   = [self button:@"声音:OBS" frame:CGRectMake(x+(gw+gap),   y, gw, gh) tag:0 action:@selector(onAudio:)];
+    _rotateBtn  = [self button:@"旋转0°" frame:CGRectMake(x+(gw+gap)*2, y, gw, gh) tag:0 action:@selector(onRotate:)];
+    _mirrorBtn  = [self button:@"镜像关" frame:CGRectMake(x+(gw+gap)*3, y, gw, gh) tag:0 action:@selector(onMirror:)];
 
     y += gh + 8;
-    _noiseBtn  = [self button:@"画面噪点 关" frame:CGRectMake(x,           y, 152, 34) tag:0 action:@selector(onNoise:)];
-    _jitterBtn = [self button:@"帧间隔波动 关" frame:CGRectMake(x+160,    y, 156, 34) tag:0 action:@selector(onJitter:)];
+    _replaceBtn = [self button:@"未替换" frame:CGRectMake(x,           y, 70, 34) tag:0 action:@selector(onStatus:)];
+    _noiseBtn   = [self button:@"画面噪点 关" frame:CGRectMake(x+76,     y, 112, 34) tag:0 action:@selector(onNoise:)];
+    _jitterBtn  = [self button:@"帧间隔波动 关" frame:CGRectMake(x+194,   y, 112, 34) tag:0 action:@selector(onJitter:)];
 
     y += 42;
     UILabel *sl = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 110, 24)];
@@ -265,15 +298,18 @@ static void V41SaveState(void) {
 
 - (void)refresh {
     if (!_panel || _collapsed) return;
-    // highlight active mode button
-    NSArray *titles = @[@"相册", @"网络", @"USB直连", @"摄像头"];
+    // v42: only the selected source is highlighted (same as the original panel).
     for (int i = 0; i < 4; i++) {
-        BOOL active = (g_mode == 1) ? (i != 3) : (i == 3);
+        BOOL active = (i == g_source);
+        if (g_source == 0) active = (i == 0);
         _modeBtns[i].backgroundColor = active
             ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
             : [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:1.0];
-        (void)titles;
     }
+    [_innerBtn setTitle:(g_innerRecord ? @"内录开" : @"内录关") forState:UIControlStateNormal];
+    _innerBtn.backgroundColor = g_innerRecord
+        ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
+        : [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:1.0];
     NSString *audioTitle = (g_audioPolicy == 0) ? @"声音:真实" :
                            (g_audioPolicy == 1) ? @"声音:OBS" : @"声音:OBS+防啸叫";
     [_audioBtn setTitle:audioTitle forState:UIControlStateNormal];
@@ -296,17 +332,84 @@ static void V41SaveState(void) {
     int af = (int)[[AudioPipeline sharedPipeline] decodedAudioFrames];
     int st = (int)[[VideoPipeline sharedPipeline] rtspState];
     NSString *conn = (st == 2) ? @"已连接" : (st == 1 ? @"连接中" : @"未连接");
-    _status.text = [NSString stringWithFormat:@"RTSP:%@  画面:%@  声音:%@\n视频帧:%d  音频帧:%d  (每秒刷新)",
-                    conn, (g_mode ? @"OBS" : @"真实"), (V41ShouldInjectAudio() ? @"OBS" : @"真实"),
-                    vf, af];
+    NSString *srcName = (g_source == 2) ? @"USB" : (g_source == 3 ? @"摄像头" : @"网络");
+    _status.text = [NSString stringWithFormat:@"%@:%@  画面:%@  声音:%@  内录:%@\n视频帧:%d  音频帧:%d  (每秒刷新)",
+                    srcName, conn, (g_mode ? @"OBS" : @"真实"), (V41ShouldInjectAudio() ? @"OBS" : @"真实"),
+                    (g_innerRecord ? @"开(不外放)" : @"关(外放)"), vf, af];
 }
 
 #pragma mark - actions
 
 - (void)onMode:(UIButton *)b {
-    // album/network/usb -> OBS replace; camera -> real camera
-    V41SetMode((b.tag == 3) ? 0 : 1);
-    V41SaveState();
+    // Mirrors the original panel: each source is a distinct, mutually exclusive
+    // selection. Album is kept as a visible entry but local-file playback is
+    // not part of this self-built pipeline.
+    if (b.tag == 0) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"相册"
+            message:@"自研库当前版本未接入本地文件源；请选择「网络」或「USB直连」。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self->_win.rootViewController presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+    if (b.tag == 3) {
+        V41SetSource(3);
+        V41SaveState();
+        [self refresh];
+        return;
+    }
+    if (b.tag == 2) {
+        V41SetSource(2);
+        V41SaveState();
+        [[V41Core shared] switchToSource:2];
+        [self refresh];
+        return;
+    }
+    // tag 1 = network
+    if (g_source == 1) {
+        [self presentNetworkURLPrompt];
+    } else {
+        V41SetSource(1);
+        V41SaveState();
+        [[V41Core shared] switchToSource:1];
+        [self refresh];
+    }
+}
+
+- (void)presentNetworkURLPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"网络拉流地址"
+        message:@"输入 OBS/MediaMTX 的 RTSP 地址，例如 rtsp://192.168.0.107:8555/live/obs"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"rtsp://host:8555/live/obs";
+        tf.text = [[V41Core shared] networkURL];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.keyboardType = UIKeyboardTypeURL;
+    }];
+    __weak V41Panel *weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"连接" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        V41Panel *strongSelf = weakSelf;
+        NSString *u = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![u hasPrefix:@"rtsp://"]) {
+            UIAlertController *bad = [UIAlertController alertControllerWithTitle:@"地址无效"
+                message:@"必须以 rtsp:// 开头" preferredStyle:UIAlertControllerStyleAlert];
+            [bad addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf->_win.rootViewController presentViewController:bad animated:YES completion:nil];
+            return;
+        }
+        [[V41Core shared] setNetworkURL:u];
+        V41SetSource(1);
+        V41SaveState();
+        [[V41Core shared] switchToSource:1];
+        [strongSelf refresh];
+    }]];
+    [self->_win.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onInner:(UIButton *)b {
+    V41SetInnerRecord(!g_innerRecord);
     [self refresh];
 }
 
@@ -369,8 +472,10 @@ static void V41SaveState(void) {
 }
 
 - (void)onReset:(UIButton *)b {
-    g_mode = 1; g_audioPolicy = 1; g_rotate = 0; g_mirror = 0;
+    g_mode = 1; g_source = 1; g_innerRecord = 1;
+    g_audioPolicy = 1; g_rotate = 0; g_mirror = 0;
     [[AudioBus shared] setPolicy:V41AudioPolicyOBS];
+    [[AudioMonitor sharedMonitor] stop];
     g_noise = 0; g_jitter = 5; g_abnoise = 3;
     _shakeSlider.value = g_jitter;
     _abSlider.value = g_abnoise;
