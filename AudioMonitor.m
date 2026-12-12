@@ -52,6 +52,12 @@ static volatile int      g_gen = 0;         // bumped on every start/stop; stale
 static volatile uint32_t g_underruns = 0;
 static volatile uint32_t g_totalCB = 0;
 
+// v42h: one-pole low-pass state for the speaker monitor (per channel).
+// alpha=0.25 at 48kHz -> -3dB around 1.8kHz, strongly attenuates the 4-8kHz
+// band where the decoded hiss lives, while keeping voice 300-2kHz intact.
+static float g_lp[2] = {0.f, 0.f};
+#define LP_ALPHA 0.25f
+
 // v42g: one-shot PCM dump. Writes the exact DIGITAL samples handed to the
 // speaker AudioQueue as a standard 48kHz stereo s16 WAV. This settles the
 // "hiss" question definitively:
@@ -142,7 +148,27 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
         AMLog("MONITOR cb=%u under=%u lastGot=%u\n", g_totalCB, g_underruns, got);
     }
 
-    // v42g: dump exactly what is about to be played, for definitive hiss diagnosis.
+    // v42h: one-pole low-pass on the MONITOR path only. The dumped digital
+    // signal showed speech-time 5-8kHz energy +11dB with flatness ~0.96
+    // (near-white hiss), while 0-1kHz stayed tonal (0.49). Rolling off the
+    // top end kills the "沙沙/嘶嘶" on the speaker. Speech intelligibility
+    // lives in 300-3400Hz, so this is inaudible for voice content. The
+    // injected (live-stream) path is NOT touched -- that PCM is separate.
+    if (got >= 4) {
+        int16_t *ps = (int16_t *)buf->mAudioData;
+        UInt32 frames = got / 4;              // stereo s16 frames
+        for (UInt32 i = 0; i < frames; i++) {
+            float l = (float)ps[i * 2];
+            float r = (float)ps[i * 2 + 1];
+            g_lp[0] += LP_ALPHA * (l - g_lp[0]);
+            g_lp[1] += LP_ALPHA * (r - g_lp[1]);
+            ps[i * 2]     = (int16_t)g_lp[0];
+            ps[i * 2 + 1] = (int16_t)g_lp[1];
+        }
+    }
+
+    // v42g: dump exactly what is about to be played (post-filter), so a next
+    // export can verify the filter removed the hiss.
     dumpWrite(buf->mAudioData, cap);
 
     if (gen != g_gen) return;                 // stop may have happened mid-read
@@ -254,6 +280,7 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
 
     g_underruns = 0;
     g_totalCB = 0;
+    g_lp[0] = g_lp[1] = 0.f;                  // v42h: reset filter state
     st = AudioQueueStart(_queue, NULL);
     _running = (st == noErr);
     _starting = NO;
