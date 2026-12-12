@@ -5,8 +5,10 @@
 
 #import "AudioMonitor.h"
 #import "AudioPipeline.h"
-#import <AVFoundation/AVAudioSession.h>
+// v42c: 不静态 import AVAudioSession —— 那会让 dylib 链接出 AVFAudio.framework，
+// 在非越狱注入环境下 dyld 之加载失败会导致抖音启动即退。改为运行时动态调用。
 #import <AudioToolbox/AudioToolbox.h>
+#import <Foundation/Foundation.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -55,11 +57,27 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
 - (void)start {
     if (_running) return;
 
-    // Original behaviour: 内录关 routes the monitored audio to the loudspeaker.
-    AVAudioSession *sess = [AVAudioSession sharedInstance];
-    NSError *err = nil;
-    [sess overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&err];
-    if (err) AMLog("MONITOR speaker route ERR=%s\n", err.localizedDescription.UTF8String ?: "?");
+    // v42c: 运行时动态调用 AVAudioSession，避免链接期依赖 AVFAudio.framework。
+    // 内录关 routes the monitored audio to the loudspeaker.
+    Class sessCls = NSClassFromString(@"AVAudioSession");
+    if (sessCls) {
+        id sess = [sessCls performSelector:@selector(sharedInstance)];
+        if ([sess respondsToSelector:@selector(overrideOutputAudioPort:error:)]) {
+            // AVAudioSessionPortOverrideSpeaker = 0
+            NSError *err = nil;
+            NSUInteger port = 0;
+            NSMethodSignature *sig = [sess methodSignatureForSelector:@selector(overrideOutputAudioPort:error:)];
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setSelector:@selector(overrideOutputAudioPort:error:)];
+                [inv setTarget:sess];
+                [inv setArgument:&port atIndex:2];
+                [inv setArgument:&err atIndex:3];
+                [inv invoke];
+                if (err) AMLog("MONITOR speaker route ERR=%s\n", err.localizedDescription.UTF8String ?: "?");
+            }
+        }
+    }
 
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
