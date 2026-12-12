@@ -1,0 +1,9 @@
+Filter = {
+    Bundles = (
+        "com.ss.iphone.ugc.Aweme",
+        "com.ss.iphone.ugc.aweme"
+    );
+    Executables = (
+        "Aweme"
+    );
+};
