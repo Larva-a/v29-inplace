@@ -497,6 +497,16 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     return n;
 }
 
+// v42e: monitor-ring fill (bytes), for start pre-roll gating.
+- (int)monitorFillBytes {
+    AudioCtx *c = gCtx;
+    if (!c) return 0;
+    pthread_mutex_lock(&c->ringLock);
+    int f = (int)c->monFill;
+    pthread_mutex_unlock(&c->ringLock);
+    return f;
+}
+
 - (void)feedAACAccessUnit:(const uint8_t *)au length:(size_t)len rtpTS:(uint64_t)ts {
     AudioCtx *c = gCtx;
     if (!c || !c->stream) return;   // v42b: USB 路径下解码器尚未就绪时直接丢弃
