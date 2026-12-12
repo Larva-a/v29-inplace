@@ -36,6 +36,14 @@
 // so the video side can align presentation to the audio clock.
 - (uint64_t)lastAudioRTPTS;
 
+// v42: local speaker monitor ring. The decode callback writes the same PCM to
+// this ring when the monitor is enabled; AudioMonitor drains it via AudioQueue.
+- (void)setMonitorEnabled:(BOOL)on;
+- (int)readMonitorPCM:(void *)outBuf maxBytes:(int)maxBytes;
+
+// v42: USB MPEG-TS source feeds raw AAC access units (already ADTS-framed).
+- (void)feedAACAccessUnit:(const uint8_t *)au length:(size_t)len rtpTS:(uint64_t)ts;
+
 // Reset decoder/ring on RTSP reconnect.
 - (void)resetAudio;
 
