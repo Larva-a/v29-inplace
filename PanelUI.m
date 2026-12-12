@@ -1,6 +1,6 @@
 //
 //  PanelUI.m
-//  v38 unified - self-drawn floating control panel.
+//  v39 unified - self-drawn floating control panel.
 //
 //  This panel is 100% our own UIKit window. It does NOT hook, enumerate or
 //  touch any Aweme internal class (that is what crashed v33/v34). It only
@@ -24,19 +24,21 @@ static volatile int g_noise   = 0;   // anti-detect sliders (visual state)
 static volatile int g_jitter  = 5;
 static volatile int g_abnoise = 3;
 
-int  V38Mode(void)                 { return g_mode; }
-void V38SetMode(int m)             { g_mode = (m == 0) ? 0 : 1; }
-BOOL V38AudioEnabled(void)         { return g_audioOn ? YES : NO; }
-void V38SetAudioEnabled(BOOL on)   { g_audioOn = on ? 1 : 0; }
-BOOL V38ShouldInjectVideo(void)    { return g_mode == 1; }
-BOOL V38ShouldInjectAudio(void)    { return (g_mode == 1 && g_audioOn); }
+int  V39Mode(void)                 { return g_mode; }
+void V39SetMode(int m)             { g_mode = (m == 0) ? 0 : 1; }
+BOOL V39AudioEnabled(void)         { return g_audioOn ? YES : NO; }
+void V39SetAudioEnabled(BOOL on)   { g_audioOn = on ? 1 : 0; }
+BOOL V39ShouldInjectVideo(void)    { return g_mode == 1; }
+// v39: audio is decoupled from picture mode — the inner-record switch alone
+// decides whether sound comes from OBS (on) or the real mic (off).
+BOOL V39ShouldInjectAudio(void)    { return g_audioOn ? YES : NO; }
 
-static NSString *V38StatePath(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v38_panel_state.txt"];
+static NSString *V39StatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v39_panel_state.txt"];
 }
 
-static void V38LoadState(void) {
-    NSString *s = [NSString stringWithContentsOfFile:V38StatePath()
+static void V39LoadState(void) {
+    NSString *s = [NSString stringWithContentsOfFile:V39StatePath()
                                             encoding:NSUTF8StringEncoding error:nil];
     NSArray *p = [s componentsSeparatedByString:@" "];
     if (p.count >= 7) {
@@ -56,19 +58,19 @@ static void V38LoadState(void) {
     }
 }
 
-static void V38SaveState(void) {
+static void V39SaveState(void) {
     NSString *s = [NSString stringWithFormat:@"%d %d %d %d %d %d %d",
                    g_mode, g_audioOn, g_rotate, g_mirror, g_noise, g_jitter, g_abnoise];
-    [s writeToFile:V38StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [s writeToFile:V39StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 // ---------------- panel ----------------
-@interface V38Panel : NSObject
+@interface V39Panel : NSObject
 + (instancetype)shared;
 - (void)install;
 @end
 
-@implementation V38Panel {
+@implementation V39Panel {
     UIWindow   *_win;
     UIView     *_panel;
     UIView     *_bar;
@@ -90,15 +92,15 @@ static void V38SaveState(void) {
 }
 
 + (instancetype)shared {
-    static V38Panel *one = nil;
+    static V39Panel *one = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ one = [[V38Panel alloc] init]; });
+    dispatch_once(&once, ^{ one = [[V39Panel alloc] init]; });
     return one;
 }
 
 - (instancetype)init {
     self = [super init];
-    if (self) V38LoadState();
+    if (self) V39LoadState();
     return self;
 }
 
@@ -175,7 +177,7 @@ static void V38SaveState(void) {
     _bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 326, 34)];
     _bar.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1.0];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 220, 34)];
-    title.text = @"OBS 融合面板 v38";
+    title.text = @"OBS 融合面板 v39";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [_bar addSubview:title];
@@ -257,7 +259,7 @@ static void V38SaveState(void) {
             : [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:1.0];
         (void)titles;
     }
-    [_audioBtn setTitle:(g_audioOn ? @"内录开" : @"内录关") forState:UIControlStateNormal];
+    [_audioBtn setTitle:(g_audioOn ? @"声音:OBS" : @"声音:真实") forState:UIControlStateNormal];
     _audioBtn.backgroundColor = g_audioOn
         ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
         : [UIColor darkGrayColor];
@@ -265,7 +267,7 @@ static void V38SaveState(void) {
     [_mirrorBtn setTitle:(g_mirror ? @"镜像开" : @"镜像关") forState:UIControlStateNormal];
     [_noiseBtn setTitle:[NSString stringWithFormat:@"画面噪点 %@", (g_noise ? @"开" : @"关")] forState:UIControlStateNormal];
     [_jitterBtn setTitle:[NSString stringWithFormat:@"帧间隔波动 %@", (g_jitter ? @"开" : @"关")] forState:UIControlStateNormal];
-    BOOL injected = V38ShouldInjectVideo();
+    BOOL injected = V39ShouldInjectVideo();
     [_replaceBtn setTitle:(injected ? @"已替换" : @"未替换") forState:UIControlStateNormal];
     _replaceBtn.backgroundColor = injected
         ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
@@ -278,7 +280,7 @@ static void V38SaveState(void) {
     int st = (int)[[VideoPipeline sharedPipeline] rtspState];
     NSString *conn = (st == 2) ? @"已连接" : (st == 1 ? @"连接中" : @"未连接");
     _status.text = [NSString stringWithFormat:@"RTSP:%@  画面:%@  声音:%@\n视频帧:%d  音频帧:%d  (每秒刷新)",
-                    conn, (g_mode ? @"OBS" : @"真实"), (V38ShouldInjectAudio() ? @"OBS" : @"环境"),
+                    conn, (g_mode ? @"OBS" : @"真实"), (V39ShouldInjectAudio() ? @"OBS" : @"真实"),
                     vf, af];
 }
 
@@ -286,51 +288,51 @@ static void V38SaveState(void) {
 
 - (void)onMode:(UIButton *)b {
     // album/network/usb -> OBS replace; camera -> real camera
-    V38SetMode((b.tag == 3) ? 0 : 1);
-    V38SaveState();
+    V39SetMode((b.tag == 3) ? 0 : 1);
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onAudio:(UIButton *)b {
-    V38SetAudioEnabled(!g_audioOn);
-    V38SaveState();
+    V39SetAudioEnabled(!g_audioOn);
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onRotate:(UIButton *)b {
     g_rotate = (g_rotate + 90) % 360;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onMirror:(UIButton *)b {
     g_mirror = g_mirror ? 0 : 1;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onNoise:(UIButton *)b {
     g_noise = g_noise ? 0 : 1;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onJitter:(UIButton *)b {
     g_jitter = g_jitter ? 0 : 5;
     _shakeSlider.value = g_jitter;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onShake:(UISlider *)s {
     g_jitter = (int)s.value;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
 - (void)onAb:(UISlider *)s {
     g_abnoise = (int)s.value;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
@@ -354,7 +356,7 @@ static void V38SaveState(void) {
     g_noise = 0; g_jitter = 5; g_abnoise = 3;
     _shakeSlider.value = g_jitter;
     _abSlider.value = g_abnoise;
-    V38SaveState();
+    V39SaveState();
     [self refresh];
 }
 
@@ -406,6 +408,6 @@ static void V38SaveState(void) {
 
 @implementation PanelUI
 + (void)install {
-    [[V38Panel shared] install];
+    [[V39Panel shared] install];
 }
 @end
