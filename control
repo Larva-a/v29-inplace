@@ -1,5 +1,5 @@
-Package: com.unifiedvideo.v40complete
-Name: v40complete
+Package: com.unifiedvideo.v41complete
+Name: v41complete
 Version: 0.0.1
 Architecture: iphoneos-arm
 Description: Self-contained RTSP virtual camera + mic for Aweme, no third-party runtime
