@@ -210,7 +210,7 @@ static void InstallHooks(void) {
     if (done) return;
     done = 1;
     g_forceMode = ReadForceMode();
-    V28HookLog("=== v35 install begin forceMode=%d ===\n", g_forceMode);
+    V28HookLog("=== v36 install begin forceMode=%d ===\n", g_forceMode);
 
     @try {
         // STEP 1: video hook
@@ -275,7 +275,7 @@ static void InstallHooks(void) {
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v35 wait AwemeCore ===\n");
+    V28HookLog("=== v36 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
