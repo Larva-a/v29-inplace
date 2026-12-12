@@ -1,0 +1,411 @@
+//
+//  PanelUI.m
+//  v38 unified - self-drawn floating control panel.
+//
+//  This panel is 100% our own UIKit window. It does NOT hook, enumerate or
+//  touch any Aweme internal class (that is what crashed v33/v34). It only
+//  writes a handful of shared C flags that Tweak.xm reads on the capture
+//  threads. Default state matches v37 (OBS video + OBS audio) so behaviour is
+//  unchanged until the user presses a button.
+//
+
+#import "PanelUI.h"
+#import "VideoPipeline.h"
+#import "AudioPipeline.h"
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+
+// ---- shared state (main thread writes, capture threads read) ----
+static volatile int g_mode    = 1;   // 1 = OBS replace, 0 = real camera + real mic
+static volatile int g_audioOn = 1;   // inner-record on  -> inject OBS audio
+static volatile int g_rotate  = 0;   // 0/90/180/270 (visual state)
+static volatile int g_mirror  = 0;   // 0 off / 1 on (visual state)
+static volatile int g_noise   = 0;   // anti-detect sliders (visual state)
+static volatile int g_jitter  = 5;
+static volatile int g_abnoise = 3;
+
+int  V38Mode(void)                 { return g_mode; }
+void V38SetMode(int m)             { g_mode = (m == 0) ? 0 : 1; }
+BOOL V38AudioEnabled(void)         { return g_audioOn ? YES : NO; }
+void V38SetAudioEnabled(BOOL on)   { g_audioOn = on ? 1 : 0; }
+BOOL V38ShouldInjectVideo(void)    { return g_mode == 1; }
+BOOL V38ShouldInjectAudio(void)    { return (g_mode == 1 && g_audioOn); }
+
+static NSString *V38StatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v38_panel_state.txt"];
+}
+
+static void V38LoadState(void) {
+    NSString *s = [NSString stringWithContentsOfFile:V38StatePath()
+                                            encoding:NSUTF8StringEncoding error:nil];
+    NSArray *p = [s componentsSeparatedByString:@" "];
+    if (p.count >= 7) {
+        g_mode    = [p[0] intValue] ? 1 : 0;
+        g_audioOn = [p[1] intValue] ? 1 : 0;
+        g_rotate  = [p[2] intValue];
+        g_mirror  = [p[3] intValue] ? 1 : 0;
+        g_noise   = [p[4] intValue];
+        g_jitter  = [p[5] intValue];
+        g_abnoise = [p[6] intValue];
+    } else {
+        // Back-compat: v37 forced mode via Documents/force_obs.txt
+        NSString *f = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/force_obs.txt"];
+        NSString *fs = [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil];
+        fs = [fs stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([fs hasPrefix:@"0"]) g_mode = 0;
+    }
+}
+
+static void V38SaveState(void) {
+    NSString *s = [NSString stringWithFormat:@"%d %d %d %d %d %d %d",
+                   g_mode, g_audioOn, g_rotate, g_mirror, g_noise, g_jitter, g_abnoise];
+    [s writeToFile:V38StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// ---------------- panel ----------------
+@interface V38Panel : NSObject
++ (instancetype)shared;
+- (void)install;
+@end
+
+@implementation V38Panel {
+    UIWindow   *_win;
+    UIView     *_panel;
+    UIView     *_bar;
+    UILabel    *_status;
+    UIButton   *_modeBtns[4];   // album, network, usb, camera
+    UIButton   *_audioBtn;
+    UIButton   *_replaceBtn;
+    UIButton   *_rotateBtn;
+    UIButton   *_mirrorBtn;
+    UIButton   *_noiseBtn;
+    UIButton   *_jitterBtn;
+    UISlider   *_shakeSlider;
+    UISlider   *_abSlider;
+    UILabel    *_shakeVal;
+    UILabel    *_abVal;
+    NSTimer    *_timer;
+    BOOL        _collapsed;
+    CGPoint     _panStart;
+}
+
++ (instancetype)shared {
+    static V38Panel *one = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ one = [[V38Panel alloc] init]; });
+    return one;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) V38LoadState();
+    return self;
+}
+
+- (void)install {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self tryBuild];
+    });
+}
+
+- (UIWindowScene *)frontScene {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (sc.activationState == UISceneActivationStateForegroundActive &&
+                [sc isKindOfClass:[UIWindowScene class]]) {
+                return (UIWindowScene *)sc;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)tryBuild {
+    if (_win) return;
+    UIWindowScene *sc = [self frontScene];
+    if (!sc || ![UIApplication sharedApplication].keyWindow) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self tryBuild]; });
+        return;
+    }
+
+    CGFloat W = 326.0, H = 322.0;
+    CGRect screen = sc.coordinateSpace.bounds;
+    _win = [[UIWindow alloc] initWithWindowScene:sc];
+    _win.frame = CGRectMake(CGRectGetWidth(screen) - W - 8, 96, W, H);
+    _win.windowLevel = UIWindowLevelNormal + 700; // above app, below system alerts; NOT key window
+    _win.backgroundColor = [UIColor clearColor];
+    _win.hidden = NO;                 // do not makeKeyAndVisible (would steal live input focus)
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    _win.rootViewController = root;
+    _panel = root.view;
+
+    [self buildUI];
+    [self refresh];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                             target:self
+                                           selector:@selector(refresh)
+                                           userInfo:nil
+                                            repeats:YES];
+}
+
+- (UIButton *)button:(NSString *)title frame:(CGRect)f tag:(NSInteger)tag action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = f;
+    b.tag = tag;
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.backgroundColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:1.0];
+    b.layer.cornerRadius = 9;
+    b.layer.masksToBounds = YES;
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    [_panel addSubview:b];
+    return b;
+}
+
+- (void)buildUI {
+    _panel.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.93];
+    _panel.layer.cornerRadius = 14;
+    _panel.layer.masksToBounds = YES;
+
+    // draggable title bar
+    _bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 326, 34)];
+    _bar.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1.0];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 220, 34)];
+    title.text = @"OBS 融合面板 v38";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:14];
+    [_bar addSubview:title];
+    UIButton *hide = [UIButton buttonWithType:UIButtonTypeCustom];
+    hide.frame = CGRectMake(280, 4, 40, 26);
+    [hide setTitle:@"收起" forState:UIControlStateNormal];
+    hide.titleLabel.font = [UIFont systemFontOfSize:13];
+    [hide setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    hide.backgroundColor = [UIColor darkGrayColor];
+    hide.layer.cornerRadius = 7;
+    [hide addTarget:self action:@selector(onHide:) forControlEvents:UIControlEventTouchUpInside];
+    [_bar addSubview:hide];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [_bar addGestureRecognizer:pan];
+    [_panel addSubview:_bar];
+
+    CGFloat x = 10, y = 42, gw = 73, gh = 40, gap = 6;
+    _modeBtns[0] = [self button:@"相册"     frame:CGRectMake(x,               y, gw, gh) tag:0 action:@selector(onMode:)];
+    _modeBtns[1] = [self button:@"网络"     frame:CGRectMake(x+(gw+gap),      y, gw, gh) tag:1 action:@selector(onMode:)];
+    _modeBtns[2] = [self button:@"USB直连"  frame:CGRectMake(x+(gw+gap)*2,   y, gw, gh) tag:2 action:@selector(onMode:)];
+    _modeBtns[3] = [self button:@"摄像头"   frame:CGRectMake(x+(gw+gap)*3,   y, gw, gh) tag:3 action:@selector(onMode:)];
+
+    y += gh + 8;
+    _audioBtn   = [self button:@"内录开" frame:CGRectMake(x,             y, gw, gh) tag:0 action:@selector(onAudio:)];
+    _rotateBtn  = [self button:@"旋转0°" frame:CGRectMake(x+(gw+gap),   y, gw, gh) tag:0 action:@selector(onRotate:)];
+    _mirrorBtn  = [self button:@"镜像关" frame:CGRectMake(x+(gw+gap)*2, y, gw, gh) tag:0 action:@selector(onMirror:)];
+    _replaceBtn = [self button:@"未替换" frame:CGRectMake(x+(gw+gap)*3, y, gw, gh) tag:0 action:@selector(onStatus:)];
+
+    y += gh + 8;
+    _noiseBtn  = [self button:@"画面噪点 关" frame:CGRectMake(x,           y, 152, 34) tag:0 action:@selector(onNoise:)];
+    _jitterBtn = [self button:@"帧间隔波动 关" frame:CGRectMake(x+160,    y, 156, 34) tag:0 action:@selector(onJitter:)];
+
+    y += 42;
+    UILabel *sl = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 110, 24)];
+    sl.text = @"画面抖动强度"; sl.textColor = [UIColor lightGrayColor]; sl.font = [UIFont systemFontOfSize:13];
+    [_panel addSubview:sl];
+    _shakeSlider = [[UISlider alloc] initWithFrame:CGRectMake(x+112, y, 150, 24)];
+    _shakeSlider.minimumValue = 0; _shakeSlider.maximumValue = 10; _shakeSlider.value = g_jitter;
+    [_shakeSlider addTarget:self action:@selector(onShake:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_shakeSlider];
+    _shakeVal = [[UILabel alloc] initWithFrame:CGRectMake(x+268, y, 46, 24)];
+    _shakeVal.textColor = [UIColor whiteColor]; _shakeVal.font = [UIFont boldSystemFontOfSize:14];
+    [_panel addSubview:_shakeVal];
+
+    y += 30;
+    UILabel *al = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 110, 24)];
+    al.text = @"音频底噪浮动"; al.textColor = [UIColor lightGrayColor]; al.font = [UIFont systemFontOfSize:13];
+    [_panel addSubview:al];
+    _abSlider = [[UISlider alloc] initWithFrame:CGRectMake(x+112, y, 150, 24)];
+    _abSlider.minimumValue = 0; _abSlider.maximumValue = 10; _abSlider.value = g_abnoise;
+    [_abSlider addTarget:self action:@selector(onAb:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_abSlider];
+    _abVal = [[UILabel alloc] initWithFrame:CGRectMake(x+268, y, 46, 24)];
+    _abVal.textColor = [UIColor whiteColor]; _abVal.font = [UIFont boldSystemFontOfSize:14];
+    [_panel addSubview:_abVal];
+
+    y += 32;
+    _status = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 306, 40)];
+    _status.numberOfLines = 2;
+    _status.textColor = [UIColor colorWithRed:0.55 green:1.0 blue:0.65 alpha:1.0];
+    _status.font = [UIFont systemFontOfSize:12];
+    [_panel addSubview:_status];
+
+    y += 44;
+    UIButton *copy = [self button:@"复制日志" frame:CGRectMake(x, y, 150, 32) tag:0 action:@selector(onCopy:)];
+    copy.backgroundColor = [UIColor colorWithRed:0.15 green:0.55 blue:0.85 alpha:1.0];
+    UIButton *reset = [self button:@"恢复默认" frame:CGRectMake(x+160, y, 156, 32) tag:0 action:@selector(onReset:)];
+    reset.backgroundColor = [UIColor darkGrayColor];
+}
+
+- (void)refresh {
+    if (!_panel || _collapsed) return;
+    // highlight active mode button
+    NSArray *titles = @[@"相册", @"网络", @"USB直连", @"摄像头"];
+    for (int i = 0; i < 4; i++) {
+        BOOL active = (g_mode == 1) ? (i != 3) : (i == 3);
+        _modeBtns[i].backgroundColor = active
+            ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
+            : [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:1.0];
+        (void)titles;
+    }
+    [_audioBtn setTitle:(g_audioOn ? @"内录开" : @"内录关") forState:UIControlStateNormal];
+    _audioBtn.backgroundColor = g_audioOn
+        ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
+        : [UIColor darkGrayColor];
+    [_rotateBtn setTitle:[NSString stringWithFormat:@"旋转%d°", g_rotate] forState:UIControlStateNormal];
+    [_mirrorBtn setTitle:(g_mirror ? @"镜像开" : @"镜像关") forState:UIControlStateNormal];
+    [_noiseBtn setTitle:[NSString stringWithFormat:@"画面噪点 %@", (g_noise ? @"开" : @"关")] forState:UIControlStateNormal];
+    [_jitterBtn setTitle:[NSString stringWithFormat:@"帧间隔波动 %@", (g_jitter ? @"开" : @"关")] forState:UIControlStateNormal];
+    BOOL injected = V38ShouldInjectVideo();
+    [_replaceBtn setTitle:(injected ? @"已替换" : @"未替换") forState:UIControlStateNormal];
+    _replaceBtn.backgroundColor = injected
+        ? [UIColor colorWithRed:0.10 green:0.68 blue:0.32 alpha:1.0]
+        : [UIColor darkGrayColor];
+    _shakeVal.text = [NSString stringWithFormat:@"%d", g_jitter];
+    _abVal.text = [NSString stringWithFormat:@"%d", g_abnoise];
+
+    int vf = (int)[[VideoPipeline sharedPipeline] decodedFrameCount];
+    int af = (int)[[AudioPipeline sharedPipeline] decodedAudioFrames];
+    int st = (int)[[VideoPipeline sharedPipeline] rtspState];
+    NSString *conn = (st == 2) ? @"已连接" : (st == 1 ? @"连接中" : @"未连接");
+    _status.text = [NSString stringWithFormat:@"RTSP:%@  画面:%@  声音:%@\n视频帧:%d  音频帧:%d  (每秒刷新)",
+                    conn, (g_mode ? @"OBS" : @"真实"), (V38ShouldInjectAudio() ? @"OBS" : @"环境"),
+                    vf, af];
+}
+
+#pragma mark - actions
+
+- (void)onMode:(UIButton *)b {
+    // album/network/usb -> OBS replace; camera -> real camera
+    V38SetMode((b.tag == 3) ? 0 : 1);
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onAudio:(UIButton *)b {
+    V38SetAudioEnabled(!g_audioOn);
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onRotate:(UIButton *)b {
+    g_rotate = (g_rotate + 90) % 360;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onMirror:(UIButton *)b {
+    g_mirror = g_mirror ? 0 : 1;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onNoise:(UIButton *)b {
+    g_noise = g_noise ? 0 : 1;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onJitter:(UIButton *)b {
+    g_jitter = g_jitter ? 0 : 5;
+    _shakeSlider.value = g_jitter;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onShake:(UISlider *)s {
+    g_jitter = (int)s.value;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onAb:(UISlider *)s {
+    g_abnoise = (int)s.value;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onStatus:(UIButton *)b {
+    [self refresh];
+}
+
+- (void)onCopy:(UIButton *)b {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/aweme_v29.txt"];
+    NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    [UIPasteboard generalPasteboard].string = (log.length > 0) ? log : @"(empty log)";
+    [b setTitle:@"已复制✓" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [b setTitle:@"复制日志" forState:UIControlStateNormal];
+    });
+}
+
+- (void)onReset:(UIButton *)b {
+    g_mode = 1; g_audioOn = 1; g_rotate = 0; g_mirror = 0;
+    g_noise = 0; g_jitter = 5; g_abnoise = 3;
+    _shakeSlider.value = g_jitter;
+    _abSlider.value = g_abnoise;
+    V38SaveState();
+    [self refresh];
+}
+
+- (void)onHide:(UIButton *)b {
+    _collapsed = YES;
+    CGRect f = _win.frame;
+    _panel.hidden = YES;
+    UIButton *bubble = [UIButton buttonWithType:UIButtonTypeCustom];
+    bubble.tag = 9988;
+    bubble.frame = CGRectMake(0, 0, 64, 64);
+    bubble.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [bubble setTitle:@"面板" forState:UIControlStateNormal];
+    bubble.backgroundColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.03 alpha:0.95];
+    bubble.layer.cornerRadius = 32;
+    [bubble addTarget:self action:@selector(onExpand:) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *p = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [bubble addGestureRecognizer:p];
+    [_win addSubview:bubble];
+    f.size = CGSizeMake(64, 64);
+    _win.frame = f;
+}
+
+- (void)onExpand:(UIButton *)b {
+    [b removeFromSuperview];
+    _collapsed = NO;
+    CGRect f = _win.frame;
+    f.size = CGSizeMake(326, 322);
+    if (f.origin.x + 326 > CGRectGetWidth(_win.windowScene.coordinateSpace.bounds)) {
+        f.origin.x = CGRectGetWidth(_win.windowScene.coordinateSpace.bounds) - 326 - 8;
+    }
+    _win.frame = f;
+    _panel.hidden = NO;
+    [self refresh];
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _panStart = _win.frame.origin;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGPoint d = [g translationInView:_win.superview ?: _win];
+        CGRect f = _win.frame;
+        f.origin.x = _panStart.x + d.x;
+        f.origin.y = _panStart.y + d.y;
+        _win.frame = f;
+    }
+}
+
+@end
+
+@implementation PanelUI
++ (void)install {
+    [[V38Panel shared] install];
+}
+@end
