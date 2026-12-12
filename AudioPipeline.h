@@ -40,6 +40,8 @@
 // this ring when the monitor is enabled; AudioMonitor drains it via AudioQueue.
 - (void)setMonitorEnabled:(BOOL)on;
 - (int)readMonitorPCM:(void *)outBuf maxBytes:(int)maxBytes;
+// v42e: current monitor-ring fill in bytes (for start pre-roll).
+- (int)monitorFillBytes;
 
 // v42: USB MPEG-TS source feeds raw AAC access units (already ADTS-framed).
 - (void)feedAACAccessUnit:(const uint8_t *)au length:(size_t)len rtpTS:(uint64_t)ts;
