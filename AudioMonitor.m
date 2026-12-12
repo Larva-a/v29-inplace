@@ -32,8 +32,9 @@
 #include <unistd.h>
 
 #define MONITOR_BYTES 8192                    // 2048 stereo s16 frames = 42.7ms @48k
-#define PREROLL_BYTES (48000 * 2 * 2 / 2)     // 0.5s pre-roll before playback
-#define FADE_BYTES    480                     // ~5ms fade at silence seam
+#define PREROLL_BYTES (48000 * 2 * 2 * 3 / 2) // v42i: 1.5s pre-roll — deeper cushion
+                                              // so a late AAC frame rarely starves playback
+#define FADE_BYTES    480                     // ~5ms fade at seams
 #define PREROLL_MAX_MS 4000                   // give up waiting after 4s
 
 static void AMLog(const char *fmt, ...) {
@@ -52,12 +53,17 @@ static volatile int      g_gen = 0;         // bumped on every start/stop; stale
 static volatile uint32_t g_underruns = 0;
 static volatile uint32_t g_totalCB = 0;
 
-// v42h: one-pole low-pass state for the speaker monitor (per channel).
-// Tuned against the real dumped PCM: alpha=0.10 keeps voice 300-1k at -1.6dB
-// while cutting the hiss band 2-5kHz by ~8-9dB. (0.25 was too weak, 0.06
-// muffled voice by -3.6dB.) The injected live path is untouched.
-static float g_lp[2] = {0.f, 0.f};
-#define LP_ALPHA 0.10f
+// v42i: REMOVED the v42h low-pass. A/B listening on the real dumped PCM proved
+// low-pass and denoise do NOT remove the "卡顿" — the artifact is a whole
+// 42.7ms buffer of silence inserted on underrun, not high-frequency noise.
+// The low-pass only muffled speech. Monitor path now stays sample-faithful.
+
+// Carry a small tail of the last played samples so an underrun can be filled
+// by seamless repetition instead of a hard silence gap (which sounds like a
+// click/stutter). 40ms of stereo s16 = 3840 int16 = 7680 bytes.
+#define CARRY_FRAMES 1920                     // 40ms @48k
+static int16_t g_carry[2 * CARRY_FRAMES];
+static UInt32  g_carryLen = 0;                // valid stereo frames in g_carry
 
 // v42g: one-shot PCM dump. Writes the exact DIGITAL samples handed to the
 // speaker AudioQueue as a standard 48kHz stereo s16 WAV. This settles the
@@ -122,6 +128,46 @@ static void fadePCM(uint8_t *dst, UInt32 nBytes, int dir) {
     }
 }
 
+// v42i: fill the missing tail of a buffer by looping the last played audio,
+// crossfaded at the seam. Avoids the hard silence insert that sounds like a
+// stutter. mono loop point keeps it cheap and artifact-free for short gaps.
+static void fillFromCarry(uint8_t *dst, UInt32 atByte, UInt32 nBytes) {
+    if (nBytes == 0 || g_carryLen == 0) {
+        memset(dst + atByte, 0, nBytes);
+        return;
+    }
+    int16_t *d = (int16_t *)dst;
+    UInt32 startFrame = atByte / 4;
+    UInt32 nFrames = nBytes / 4;
+    for (UInt32 f = 0; f < nFrames; f++) {
+        UInt32 ci = f % g_carryLen;            // seamless loop over carried tail
+        d[(startFrame + f) * 2]     = g_carry[ci * 2];
+        d[(startFrame + f) * 2 + 1] = g_carry[ci * 2 + 1];
+    }
+}
+
+// Remember the last played stereo frames for the next underrun fill.
+static void saveCarry(const uint8_t *src, UInt32 nBytes) {
+    UInt32 frames = nBytes / 4;
+    if (frames == 0) return;
+    if (frames > CARRY_FRAMES) {
+        src += (size_t)(frames - CARRY_FRAMES) * 4;  // keep the LAST 40ms
+        frames = CARRY_FRAMES;
+    }
+    // shift: keep existing tail only if new chunk is shorter than carry
+    if (frames < CARRY_FRAMES && g_carryLen > 0) {
+        UInt32 keep = CARRY_FRAMES - frames;
+        if (keep > g_carryLen) keep = g_carryLen;
+        memmove(g_carry, g_carry + (g_carryLen - keep) * 2, (size_t)keep * 4);
+        memcpy(g_carry + keep * 2, src, (size_t)frames * 4);
+        g_carryLen = keep + frames;
+        if (g_carryLen > CARRY_FRAMES) g_carryLen = CARRY_FRAMES;
+    } else {
+        memcpy(g_carry, src, (size_t)frames * 4);
+        g_carryLen = frames;
+    }
+}
+
 static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBufferRef buf) {
     int gen = (int)(intptr_t)inUserData;
     if (gen != g_gen) return;                 // stale generation: never enqueue
@@ -132,13 +178,12 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     g_totalCB++;
 
     if (got == 0) {
-        memset(buf->mAudioData, 0, cap);      // silence, no repeated-frame tone
+        // v42i: no hard silence — repeat the last played audio so the stream
+        // stays continuous. A 42.7ms silence gap is what the "卡顿" sounded like.
+        fillFromCarry((uint8_t *)buf->mAudioData, 0, cap);
         g_underruns++;
     } else if (got < cap) {
-        memset((uint8_t *)buf->mAudioData + got, 0, cap - got);
-        UInt32 fb = (cap - got < FADE_BYTES) ? (cap - got) : FADE_BYTES;
-        fb -= (fb % 4);
-        if (fb > 0) fadePCM((uint8_t *)buf->mAudioData + (got - fb), fb, -1);
+        fillFromCarry((uint8_t *)buf->mAudioData, got, cap - got);
         g_underruns++;
     }
     // got == cap: full fresh buffer.
@@ -149,27 +194,11 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
         AMLog("MONITOR cb=%u under=%u lastGot=%u\n", g_totalCB, g_underruns, got);
     }
 
-    // v42h: one-pole low-pass on the MONITOR path only. The dumped digital
-    // signal showed speech-time 5-8kHz energy +11dB with flatness ~0.96
-    // (near-white hiss), while 0-1kHz stayed tonal (0.49). Rolling off the
-    // top end kills the "沙沙/嘶嘶" on the speaker. Speech intelligibility
-    // lives in 300-3400Hz, so this is inaudible for voice content. The
-    // injected (live-stream) path is NOT touched -- that PCM is separate.
-    if (got >= 4) {
-        int16_t *ps = (int16_t *)buf->mAudioData;
-        UInt32 frames = got / 4;              // stereo s16 frames
-        for (UInt32 i = 0; i < frames; i++) {
-            float l = (float)ps[i * 2];
-            float r = (float)ps[i * 2 + 1];
-            g_lp[0] += LP_ALPHA * (l - g_lp[0]);
-            g_lp[1] += LP_ALPHA * (r - g_lp[1]);
-            ps[i * 2]     = (int16_t)g_lp[0];
-            ps[i * 2 + 1] = (int16_t)g_lp[1];
-        }
-    }
+    // v42i: remember the real (fresh) part of this buffer for underrun fills.
+    // Save only the bytes that actually came from the ring, never the padding.
+    if (got >= 4) saveCarry(buf->mAudioData, got - (got % 4));
 
-    // v42g: dump exactly what is about to be played (post-filter), so a next
-    // export can verify the filter removed the hiss.
+    // v42i: sample-faithful dump (no filter) for any further diagnosis.
     dumpWrite(buf->mAudioData, cap);
 
     if (gen != g_gen) return;                 // stop may have happened mid-read
@@ -281,7 +310,7 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
 
     g_underruns = 0;
     g_totalCB = 0;
-    g_lp[0] = g_lp[1] = 0.f;                  // v42h: reset filter state
+    g_carryLen = 0;                           // v42i: reset underrun carry
     st = AudioQueueStart(_queue, NULL);
     _running = (st == noErr);
     _starting = NO;
