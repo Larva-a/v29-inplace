@@ -354,7 +354,11 @@ static void V41SaveState(void) {
         return;
     }
     if (b.tag == 3) {
+        // 摄像头模式 = 真实画面 + 环境音：停掉 OBS 外放、声音切回真实麦克风。
+        // 否则点了摄像头后 OBS 声音仍从扬声器放出（用户反馈的问题）。
         V41SetSource(3);
+        V41SetInnerRecord(1);              // 内录开 -> 停外放
+        V41SetAudioPolicy(0);              // 声音:真实
         V41SaveState();
         [self refresh];
         return;
