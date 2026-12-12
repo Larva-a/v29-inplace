@@ -14,6 +14,7 @@
 //
 
 #import "AudioPipeline.h"
+#import "AVSync.h"
 
 #import <AudioToolbox/AudioToolbox.h>
 
@@ -364,6 +365,12 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         c->ringFill -= (size_t)n;
     }
     pthread_mutex_unlock(&c->ringLock);
+    if (n > 0) {
+        // Feed the sync monitor the audio clock position actually handed to
+        // the mic hook. Video side reports its frame TS in the hook after a
+        // successful in-place write; AVSync derives drift from the pair.
+        [[AVSync shared] noteAudioConsumed:c->lastTS];
+    }
     return n;
 }
 
