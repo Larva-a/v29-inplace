@@ -363,7 +363,7 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         gCtx = c;
         c->ringBytes = 48000 * 2 * 2 * 4;
         c->ring = (int16_t *)malloc(c->ringBytes);
-        c->monBytes = 48000 * 2 * 2;   // 1 second of monitor audio
+        c->monBytes = 48000 * 2 * 2 * 3;   // v42d: 3s monitor buffer absorbs network jitter
         c->monRing = (int16_t *)malloc(c->monBytes);
         pthread_mutex_init(&c->ringLock, NULL);
 
