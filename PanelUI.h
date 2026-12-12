@@ -17,6 +17,18 @@ int  V41Mode(void);
 void V41SetMode(int m);
 BOOL V41ShouldInjectVideo(void);
 
+// v42 source selection (mirrors the original panel):
+// 0 = album (not wired in this build), 1 = network RTSP,
+// 2 = USB direct (tcp listen 8556), 3 = real camera.
+int  V41Source(void);
+void V41SetSource(int s);
+
+// v42 inner-record semantics (same as original):
+// YES = OBS audio is injected but NOT played on the phone speaker.
+// NO  = OBS audio is also played through the speaker (local monitor).
+BOOL V41InnerRecord(void);
+void V41SetInnerRecord(BOOL on);
+
 // audio source: 0 = real mic, 1 = OBS, 2 = OBS with echo guard
 int  V41AudioPolicyValue(void);
 void V41SetAudioPolicy(int p);
