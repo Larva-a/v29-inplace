@@ -151,8 +151,9 @@ static void V41SaveState(void) {
 }
 
 - (void)install {
-    if (!g_innerRecord) [[AudioMonitor sharedMonitor] start];
+    // v42b: 音频会话/外放必须在主线程初始化，后台线程调 AVAudioSession 会崩
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_innerRecord) [[AudioMonitor sharedMonitor] start];
         [self tryBuild];
     });
 }
