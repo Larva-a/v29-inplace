@@ -1,6 +1,6 @@
 //
 //  PanelUI.h
-//  v38 unified - self-drawn floating control panel (no dependency on v24).
+//  v39 unified - self-drawn floating control panel (no dependency on v24).
 //
 //  Shared injection state. Written on the main thread by the panel, read on
 //  AVFoundation capture threads by Tweak.xm. Plain ints/BOOLs are fine here.
@@ -15,15 +15,16 @@ extern "C" {
 #endif
 
 // mode: 0 = real camera + real mic, 1 = OBS video (+ OBS audio when enabled)
-int  V38Mode(void);
-void V38SetMode(int m);
+int  V39Mode(void);
+void V39SetMode(int m);
 
-// inner-record: when on (and mode==1) OBS audio is injected into the stream.
-BOOL V38AudioEnabled(void);
-void V38SetAudioEnabled(BOOL on);
+// inner-record: independent of picture mode. ON -> OBS audio injected,
+// OFF -> real microphone passes through unchanged.
+BOOL V39AudioEnabled(void);
+void V39SetAudioEnabled(BOOL on);
 
-BOOL V38ShouldInjectVideo(void);
-BOOL V38ShouldInjectAudio(void);
+BOOL V39ShouldInjectVideo(void);
+BOOL V39ShouldInjectAudio(void);
 
 #ifdef __cplusplus
 }
