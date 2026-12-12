@@ -1,15 +1,16 @@
 //
 //  AudioPipeline.m
-//  v33 unified
+//  v37 unified
 //
 //  RTSP audio track: mpeg4-generic / AAC-hbr, config=1190 (AAC-LC 48kHz 2ch),
 //  sizelength=13, indexlength=3, indexdeltalength=3 (from SDP fmtp).
-//  RTP payload (RFC 3640 / RFC 6416):
-//    [AU-headers-length:2 bytes big-endian, in BITS]
-//    [AU headers: ceil(bits/8) bytes]
-//    [AU payloads concatenated]
-//  Each AU is one AAC access unit (raw AAC, no ADTS). We feed it to
-//  AudioConverter with the AudioSpecificConfig derived from config=0x1190.
+//
+//  v37 FIX: v33-v36 manually set a 2-byte AudioSpecificConfig as
+//  kAudioConverterDecompressionMagicCookie; iOS rejected it with '!dat' so NO
+//  audio was ever decoded. v37 wraps each raw AAC access unit in a 7-byte ADTS
+//  frame (self-describing) and feeds it to AudioFileStreamParseBytes, the
+//  Apple-supported way to decode raw AAC. AudioFileStream derives the ASC
+//  itself from ADTS -> no manual magic cookie, no '!dat'.
 //
 
 #import "AudioPipeline.h"
@@ -38,181 +39,222 @@ static void AOLog(const char *fmt, ...) {
     fclose(fp);
 }
 
-// ---------- ADTS helper: build an ADTS header for one raw AAC frame ----------
-// We decode via AudioConverter fed with a magic-cookie ASBD. An alternative
-// (more robust across iOS versions) is to wrap each raw AU in ADTS and let
-// AudioFileStream/AudioConverter parse it. We use the ASBD cookie path since
-// the config is fixed and known.
-
 typedef struct {
+    AudioFileStreamID stream;
     AudioConverterRef conv;
     AudioStreamBasicDescription inASBD;
     AudioStreamBasicDescription outASBD;
+    int convReady;
 
-    // PCM ring buffer (interleaved s16)
     int16_t *ring;
-    size_t   ringBytes;     // capacity in bytes
-    size_t   ringW;         // write pos (bytes)
-    size_t   ringR;         // read pos (bytes)
-    size_t   ringFill;      // bytes available
+    size_t   ringBytes;
+    size_t   ringW;
+    size_t   ringR;
+    size_t   ringFill;
     pthread_mutex_t ringLock;
 
-    uint64_t lastTS;        // RTP ts (48k) of last sample handed out
+    uint64_t lastTS;
     int decodedFrames;
     int rtpPackets;
     int convErrors;
+    int streamErrors;
     NSString *lastError;
-
-    // AU reassembly scratch
-    uint8_t *auData;
-    size_t   auCap;
 } AudioCtx;
 
 static AudioCtx *gCtx = NULL;
 
-// Parse the 2-byte AudioSpecificConfig from config=0x1190.
-// 0x1190 = 0001 0001 1001 0000
-//   audioObjectType = 5 bits = 00010 = 2  (AAC LC)
-//   samplingFreqIdx = 4 bits = 0011  = 3  (48000)
-//   channelConfig   = 4 bits = 0010  = 2  (stereo)
-// ASC bytes for AudioConverter magic cookie = {0x11, 0x90}.
-static void BuildASC(uint8_t out[2]) {
-    out[0] = 0x11;
-    out[1] = 0x90;
+static void RingAppend(AudioCtx *c, const void *src, size_t n) {
+    if (!c->ring || n == 0) return;
+    pthread_mutex_lock(&c->ringLock);
+    if (c->ringFill + n > c->ringBytes) {
+        size_t drop = c->ringFill + n - c->ringBytes;
+        c->ringR = (c->ringR + drop) % c->ringBytes;
+        c->ringFill -= drop;
+    }
+    size_t w = c->ringW;
+    size_t first = c->ringBytes - w;
+    if (n <= first) {
+        memcpy((uint8_t *)c->ring + w, src, n);
+    } else {
+        memcpy((uint8_t *)c->ring + w, src, first);
+        memcpy((uint8_t *)c->ring, (const uint8_t *)src + first, n - first);
+    }
+    c->ringW = (w + n) % c->ringBytes;
+    c->ringFill += n;
+    pthread_mutex_unlock(&c->ringLock);
 }
+
+typedef struct {
+    const uint8_t *data;
+    UInt32 size;
+    UInt32 inCh;
+    AudioStreamPacketDescription pktDesc;
+} ConvInput;
 
 static OSStatus AACInputProc(AudioConverterRef inAudioConverter,
                              UInt32 *ioNumberDataPackets,
                              AudioBufferList *ioData,
                              AudioStreamPacketDescription **outASPD,
                              void *inUserData) {
-    AudioCtx *ctx = (AudioCtx *)inUserData;
-    if (!ctx || !ctx->auData || ctx->auCap == 0) {
+    ConvInput *ci = (ConvInput *)inUserData;
+    if (!ci || !ci->data || ci->size == 0) {
         *ioNumberDataPackets = 0;
         ioData->mBuffers[0].mDataByteSize = 0;
         return noErr;
     }
-    // One AudioConverter call consumes the whole AU as one packet.
     UInt32 want = *ioNumberDataPackets;
     if (want > 1) want = 1;
     ioData->mNumberBuffers = 1;
-    ioData->mBuffers[0].mNumberChannels = 2;
-    ioData->mBuffers[0].mData = ctx->auData;
-    ioData->mBuffers[0].mDataByteSize = (UInt32)ctx->auCap;
+    ioData->mBuffers[0].mNumberChannels = ci->inCh;
+    ioData->mBuffers[0].mData = (void *)ci->data;
+    ioData->mBuffers[0].mDataByteSize = ci->size;
     *ioNumberDataPackets = 1;
-    if (outASPD) *outASPD = NULL;
+    if (outASPD) {
+        ci->pktDesc.mStartOffset = 0;
+        ci->pktDesc.mVariableFramesInPacket = 0;
+        ci->pktDesc.mDataByteSize = ci->size;
+        *outASPD = &ci->pktDesc;
+    }
     return noErr;
 }
 
-static void EnsureAudioCtx(void) {
-    if (gCtx) return;
-    AudioCtx *c = (AudioCtx *)calloc(1, sizeof(AudioCtx));
-    gCtx = c;
-
-    // Output: interleaved s16, 48000Hz, 2ch
-    c->outASBD.mSampleRate = 48000;
-    c->outASBD.mFormatID = kAudioFormatLinearPCM;
-    c->outASBD.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    c->outASBD.mBytesPerPacket = 4;   // 2ch * 2 bytes
-    c->outASBD.mFramesPerPacket = 1;
-    c->outASBD.mBytesPerFrame = 4;
-    c->outASBD.mChannelsPerFrame = 2;
-    c->outASBD.mBitsPerChannel = 16;
-
-    // Input: AAC-LC, 48000Hz, 2ch
-    c->inASBD.mSampleRate = 48000;
-    c->inASBD.mFormatID = kAudioFormatMPEG4AAC;
-    c->inASBD.mFormatFlags = 0;
-    c->inASBD.mBytesPerPacket = 0;
-    c->inASBD.mFramesPerPacket = 1024;
-    c->inASBD.mBytesPerFrame = 0;
-    c->inASBD.mChannelsPerFrame = 2;
-    c->inASBD.mBitsPerChannel = 0;
-
-    OSStatus st = AudioConverterNew(&c->inASBD, &c->outASBD, &c->conv);
-    if (st != noErr || !c->conv) {
-        c->lastError = [NSString stringWithFormat:@"conv_new=%d", (int)st];
-        AOLog("AUDIO conv new FAIL status=%d\n", (int)st);
+static void EnsureConverter(AudioCtx *c) {
+    if (c->convReady || !c->stream) return;
+    UInt32 sz = sizeof(c->inASBD);
+    OSStatus st = AudioFileStreamGetProperty(c->stream,
+                                             kAudioFileStreamProperty_DataFormat,
+                                             &sz, &c->inASBD);
+    if (st != noErr) {
+        c->streamErrors++;
+        if (c->streamErrors <= 3) AOLog("AUDIO get DataFormat ERR=%d\n", (int)st);
         return;
     }
-    uint8_t asc[2];
-    BuildASC(asc);
-    st = AudioConverterSetProperty(c->conv, kAudioConverterDecompressionMagicCookie,
-                                   sizeof(asc), asc);
-    AOLog("AUDIO conv created=%p magiccookie status=%d asc=%02x%02x\n",
-          c->conv, (int)st, asc[0], asc[1]);
+    memset(&c->outASBD, 0, sizeof(c->outASBD));
+    c->outASBD.mSampleRate = c->inASBD.mSampleRate;
+    c->outASBD.mFormatID = kAudioFormatLinearPCM;
+    c->outASBD.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    c->outASBD.mChannelsPerFrame = c->inASBD.mChannelsPerFrame;
+    c->outASBD.mBitsPerChannel = 16;
+    c->outASBD.mFramesPerPacket = 1;
+    c->outASBD.mBytesPerFrame = c->outASBD.mChannelsPerFrame * 2;
+    c->outASBD.mBytesPerPacket = c->outASBD.mBytesPerFrame;
 
-    c->ringBytes = 48000 * 2 * 2 * 4;  // 4 seconds of stereo s16
-    c->ring = (int16_t *)malloc(c->ringBytes);
-    c->auCap = 8192;
-    c->auData = (uint8_t *)malloc(c->auCap);
-    pthread_mutex_init(&c->ringLock, NULL);
-}
-
-// Decode one raw AAC access unit into PCM and append to ring.
-static void DecodeAU(AudioCtx *c, const uint8_t *au, size_t auLen, uint64_t rtpTS) {
-    if (!c->conv || auLen == 0) return;
-    if (auLen > c->auCap) {
-        free(c->auData);
-        c->auData = (uint8_t *)malloc(auLen);
-        c->auCap = auLen;
-    }
-    memcpy(c->auData, au, auLen);
-
-    // Output buffer: one AAC-LC frame = 1024 frames * 2ch * 2 bytes = 4096
-    const int outBytes = 1024 * 2 * 2;
-    int16_t *pcm = (int16_t *)malloc(outBytes);
-
-    AudioBufferList outBuf;
-    outBuf.mNumberBuffers = 1;
-    outBuf.mBuffers[0].mNumberChannels = 2;
-    outBuf.mBuffers[0].mData = pcm;
-    outBuf.mBuffers[0].mDataByteSize = outBytes;
-
-    UInt32 packets = 1;
-    OSStatus st = AudioConverterFillComplexBuffer(c->conv, AACInputProc, c,
-                                                   &packets, &outBuf, NULL);
-    if ((st == noErr || st == 1) && outBuf.mBuffers[0].mDataByteSize > 0) {
-        size_t nbytes = outBuf.mBuffers[0].mDataByteSize;
-        pthread_mutex_lock(&c->ringLock);
-        // If ring would overflow, drop oldest.
-        if (c->ringFill + nbytes > c->ringBytes) {
-            size_t drop = c->ringFill + nbytes - c->ringBytes;
-            c->ringR = (c->ringR + drop) % c->ringBytes;
-            c->ringFill -= drop;
-        }
-        size_t w = c->ringW;
-        size_t first = c->ringBytes - w;
-        if (nbytes <= first) {
-            memcpy((uint8_t *)c->ring + w, pcm, nbytes);
-        } else {
-            memcpy((uint8_t *)c->ring + w, pcm, first);
-            memcpy((uint8_t *)c->ring, pcm + first, nbytes - first);
-        }
-        c->ringW = (w + nbytes) % c->ringBytes;
-        c->ringFill += nbytes;
-        c->lastTS = rtpTS;
-        c->decodedFrames++;
-        pthread_mutex_unlock(&c->ringLock);
-        if (c->decodedFrames <= 3 || c->decodedFrames % 300 == 0) {
-            AOLog("AUDIO decoded frames=%d auLen=%zu pcmBytes=%zu ts=%llu fill=%zu\n",
-                  c->decodedFrames, auLen, nbytes,
-                  (unsigned long long)rtpTS, c->ringFill);
-        }
-    } else {
+    st = AudioConverterNew(&c->inASBD, &c->outASBD, &c->conv);
+    if (st != noErr || !c->conv) {
         c->convErrors++;
-        if (c->convErrors <= 8 || c->convErrors % 200 == 0) {
-            AOLog("AUDIO decode ERR status=%d auLen=%zu errs=%d\n",
-                  (int)st, auLen, c->convErrors);
-        }
+        if (c->convErrors <= 3) AOLog("AUDIO conv new ERR=%d\n", (int)st);
+        return;
     }
-    free(pcm);
+    UInt32 cookieSize = 0;
+    if (AudioFileStreamGetPropertyInfo(c->stream,
+                                       kAudioFileStreamProperty_MagicCookieData,
+                                       &cookieSize, NULL) == noErr && cookieSize > 0) {
+        void *cookie = malloc(cookieSize);
+        if (cookie && AudioFileStreamGetProperty(c->stream,
+                                                 kAudioFileStreamProperty_MagicCookieData,
+                                                 &cookieSize, cookie) == noErr) {
+            AudioConverterSetProperty(c->conv, kAudioConverterDecompressionMagicCookie,
+                                      cookieSize, cookie);
+        }
+        free(cookie);
+    }
+    c->convReady = 1;
+    AOLog("AUDIO conv ready rate=%.0f ch=%u fmt=%u\n",
+          c->inASBD.mSampleRate, (unsigned)c->inASBD.mChannelsPerFrame,
+          (unsigned)c->inASBD.mFormatFlags);
 }
 
-// Parse RFC 3640 AU headers for mpeg4-generic.
-// fmtp: sizelength=13 indexlength=3 indexdeltalength=3
-// AU-header bits = 13 + 3 + 3 = 19, padded to 24 bits (3 bytes) per AU.
-// AU-headers-length field gives total header bits (e.g. 19 for one AU).
+static void AFSPropertyListener(void *inClientData,
+                                AudioFileStreamID inAudioFileStream,
+                                AudioFileStreamPropertyID inPropertyID,
+                                UInt32 *ioFlags) {
+    AudioCtx *c = (AudioCtx *)inClientData;
+    if (inPropertyID == kAudioFileStreamProperty_DataFormat) EnsureConverter(c);
+}
+
+static void AFSPacketListener(void *inClientData,
+                              UInt32 inNumberBytes,
+                              UInt32 inNumberPackets,
+                              const void *inInputData,
+                              AudioStreamPacketDescription *inPacketDescriptions) {
+    AudioCtx *c = (AudioCtx *)inClientData;
+    EnsureConverter(c);
+    if (!c->convReady) return;
+
+    AudioStreamPacketDescription *desc = inPacketDescriptions;
+    const uint8_t *base = (const uint8_t *)inInputData;
+    UInt32 totalSamples = 0;
+
+    for (UInt32 p = 0; p < inNumberPackets; p++) {
+        UInt32 off = desc ? desc[p].mStartOffset : 0;
+        UInt32 sz = desc ? desc[p].mDataByteSize : inNumberBytes;
+        if (sz == 0 || off + sz > inNumberBytes) continue;
+
+        ConvInput ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.data = base + off;
+        ci.size = sz;
+        ci.inCh = c->inASBD.mChannelsPerFrame;
+
+        const int maxFrames = 4096;
+        size_t outBytes = (size_t)maxFrames * c->outASBD.mBytesPerFrame;
+        int16_t *pcm = (int16_t *)malloc(outBytes);
+
+        AudioBufferList outBuf;
+        outBuf.mNumberBuffers = 1;
+        outBuf.mBuffers[0].mNumberChannels = c->outASBD.mChannelsPerFrame;
+        outBuf.mBuffers[0].mData = pcm;
+        outBuf.mBuffers[0].mDataByteSize = (UInt32)outBytes;
+
+        UInt32 frames = maxFrames;
+        OSStatus st = AudioConverterFillComplexBuffer(c->conv, AACInputProc, &ci,
+                                                       &frames, &outBuf, NULL);
+        if ((st == noErr || st == 1) && outBuf.mBuffers[0].mDataByteSize > 0) {
+            RingAppend(c, pcm, outBuf.mBuffers[0].mDataByteSize);
+            totalSamples += frames;
+            c->decodedFrames++;
+        } else {
+            c->convErrors++;
+        }
+        free(pcm);
+    }
+    if (c->decodedFrames <= 3 || c->decodedFrames % 300 == 0) {
+        AOLog("AUDIO decoded frames=%d pkts=%u samples=%u fill=%zu\n",
+              c->decodedFrames, inNumberPackets, totalSamples, c->ringFill);
+    }
+}
+
+// 7-byte ADTS header for one AAC-LC 48000 2ch frame (config 0x1190).
+static void BuildADTS(uint8_t h[7], int payloadLen) {
+    int frameLen = 7 + payloadLen;  // ADTS frame_length includes its 7-byte header
+    int profile = 1;  // AAC-LC = AOT-1
+    int sf = 3;       // 48000
+    int ch = 2;
+    h[0] = 0xFF;
+    h[1] = 0xF1;
+    h[2] = (uint8_t)((profile << 6) | (sf << 2) | (0 << 1) | ((ch >> 2) & 1));
+    h[3] = (uint8_t)(((ch & 3) << 6) | ((frameLen >> 11) & 3));
+    h[4] = (uint8_t)((frameLen >> 3) & 0xFF);
+    h[5] = (uint8_t)(((frameLen & 7) << 5) | 0x1F);
+    h[6] = 0xFC;
+}
+
+static void DecodeAU(AudioCtx *c, const uint8_t *au, size_t auLen, uint64_t rtpTS) {
+    if (!c->stream || auLen == 0 || auLen > 8192) return;
+    c->lastTS = rtpTS;
+    uint8_t frame[7 + 8192];
+    BuildADTS(frame, (int)auLen);
+    memcpy(frame + 7, au, auLen);
+    OSStatus st = AudioFileStreamParseBytes(c->stream, (UInt32)(7 + auLen), frame, 0);
+    if (st != noErr) {
+        c->streamErrors++;
+        if (c->streamErrors <= 5 || c->streamErrors % 500 == 0) {
+            AOLog("AUDIO AFS parse ERR=%d auLen=%zu errs=%d\n",
+                  (int)st, auLen, c->streamErrors);
+        }
+    }
+}
+
 static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t rtpTS) {
     AudioCtx *c = gCtx;
     if (!c || payloadLen < 2) return;
@@ -221,24 +263,17 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     int auHeaderBits = (payload[0] << 8) | payload[1];
     int pos = 2;
     if (auHeaderBits <= 0 || auHeaderBits > payloadLen * 8) {
-        // Some senders omit AU headers: treat the whole payload as one AU.
-        if (payloadLen > 2) {
-            if (c->rtpPackets <= 3) AOLog("AUDIO no-AU-header, raw len=%d\n", payloadLen);
-            DecodeAU(c, payload, (size_t)payloadLen, rtpTS);
-        }
+        if (payloadLen > 2) DecodeAU(c, payload, (size_t)payloadLen, rtpTS);
         return;
     }
 
-    // Number of AU headers. Each AU header is 19 bits in the bitstream but
-    // AU-headers-length is the exact bit count, so derive count from it.
-    const int AU_BITS = 13 + 3 + 3; // 19
+    // Observed AU-headers-length = 16 bits => one AU header = 13-bit size + 3-bit index.
+    const int AU_BITS = 16;
     int auCount = (auHeaderBits + AU_BITS - 1) / AU_BITS;
     if (auCount < 1) auCount = 1;
     size_t headerBytes = (auHeaderBits + 7) / 8;
     if (pos + (int)headerBytes > payloadLen) return;
 
-    // Read AU sizes (13 bits each) from the bitstream. AU-Index(3)/delta(3)
-    // follow but we don't need them for sequential AAC.
     int *sizes = (int *)calloc((size_t)auCount, sizeof(int));
     int bitPos = 0;
     for (int i = 0; i < auCount; i++) {
@@ -250,8 +285,8 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
             v = (v << 1) | ((payload[byte] >> (7 - bit)) & 1);
             bitPos++;
         }
-        sizes[i] = (int)v;   // AU-size = actual size (RFC: value is size, some add +1)
-        bitPos += 3 + 3;     // skip AU-Index + AU-Index-delta
+        sizes[i] = (int)v;
+        bitPos += 3;  // skip index
     }
     pos += (int)headerBytes;
 
@@ -277,13 +312,27 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
 
 - (instancetype)init {
     self = [super init];
-    if (self) EnsureAudioCtx();
+    if (self) {
+        AudioCtx *c = (AudioCtx *)calloc(1, sizeof(AudioCtx));
+        gCtx = c;
+        c->ringBytes = 48000 * 2 * 2 * 4;
+        c->ring = (int16_t *)malloc(c->ringBytes);
+        pthread_mutex_init(&c->ringLock, NULL);
+
+        OSStatus st = AudioFileStreamOpen(c, AFSPropertyListener, AFSPacketListener,
+                                          kAudioFileAAC_ADTSType, &c->stream);
+        if (st != noErr) {
+            c->streamErrors++;
+            AOLog("AUDIO AFS open ERR=%d\n", (int)st);
+        } else {
+            AOLog("AUDIO AFS opened (ADTS)\n");
+        }
+    }
     return self;
 }
 
 - (void)handleRTPPacket:(const unsigned char *)pkt length:(int)len {
     if (len < 12) return;
-    // RTP header length + CSRC + extension
     int csrcCount = pkt[0] & 0x0f;
     int offset = 12 + csrcCount * 4;
     if ((pkt[0] >> 4) & 0x01) {
@@ -318,9 +367,7 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     return n;
 }
 
-- (uint64_t)lastAudioRTPTS {
-    return gCtx ? gCtx->lastTS : 0;
-}
+- (uint64_t)lastAudioRTPTS { return gCtx ? gCtx->lastTS : 0; }
 
 - (void)resetAudio {
     AudioCtx *c = gCtx;
@@ -329,6 +376,7 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     c->ringR = 0; c->ringW = 0; c->ringFill = 0;
     pthread_mutex_unlock(&c->ringLock);
     if (c->conv) AudioConverterReset(c->conv);
+    if (c->stream) AudioFileStreamParseBytes(c->stream, 0, NULL, kAudioFileStreamParseFlag_Discontinuity);
 }
 
 - (int)decodedAudioFrames { return gCtx ? gCtx->decodedFrames : 0; }
