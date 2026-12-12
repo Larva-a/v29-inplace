@@ -1,20 +1,54 @@
 //
 //  AVSync.m
-//  v40-complete
+//  v41-complete  -- CORRECTED alignment engine.
+//
+//  Why the old version was wrong (all three fixed here):
+//   (1) It subtracted raw audioTS/48000 - videoTS/90000. The two RTP axes have
+//       INDEPENDENT random origins, so that is a big constant, not drift.
+//       -> anchor each axis, calibrate the constant offset over N pairs.
+//   (2) Audio used the newest DECODED ts (c->lastTS) while the ring still held
+//       unplayed PCM -> audio looked permanently ahead.
+//       -> caller now passes the PLAY cursor ts (see AudioPipeline.playTS).
+//   (3) Sign was inverted: audio ahead triggered a drop (makes it worse).
+//       -> audio ahead => repeat (negative adjustment).
 //
 
 #import "AVSync.h"
 #import <pthread.h>
 #import <math.h>
 
+// Calibration: number of paired samples to average the fixed inter-axis offset.
+static const int kCalibSamples = 20;
+// Deadband: ignore drift below this (ms) — jitter, not real drift.
+static const double kDeadbandMs = 12.0;
+// One AAC frame = 1024 samples @48k = 21.33ms.
+static const double kFrameMs = 21.3333;
+
 @implementation AVSync {
     pthread_mutex_t _lock;
-    uint64_t _videoTS;   // 90kHz
-    uint64_t _audioTS;   // 48kHz
+
+    // anchors (absolute RTP ts of the first sample on each axis)
+    uint64_t _videoAnchor;
+    uint64_t _audioAnchor;
     BOOL _haveVideo;
     BOOL _haveAudio;
+
+    // relative media time (seconds since anchor)
+    double _videoRel;
+    double _audioRel;
+
+    // fixed offset between axes, learned during calibration
+    double _offsetMs;
+    int _calibCount;
+    double _calibSum;
+    BOOL _calibrated;
+
+    // current signed drift and pending correction
     double _driftMs;
     int _adjustFrames;
+    int _appliedTotal;   // diagnostics: total frames corrected
+    int _repeatTotal;
+    int _dropTotal;
 }
 
 + (instancetype)shared {
@@ -35,58 +69,113 @@
 
 - (void)reset {
     pthread_mutex_lock(&_lock);
-    _videoTS = 0; _audioTS = 0;
+    _videoAnchor = 0; _audioAnchor = 0;
     _haveVideo = NO; _haveAudio = NO;
+    _videoRel = 0; _audioRel = 0;
+    _offsetMs = 0; _calibCount = 0; _calibSum = 0; _calibrated = NO;
     _driftMs = 0; _adjustFrames = 0;
+    _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
     pthread_mutex_unlock(&_lock);
 }
 
-// Convert each side to seconds relative to its own first observation, so we
-// never assume the absolute RTP epochs are equal (they usually are, but a
-// reconnect can shift one side). Anchoring on first-seen makes drift robust.
+// Convert a RTP timestamp on its OWN axis to seconds since its anchor.
+// Guard against wrap (32-bit RTP) and non-monotonic jumps by ignoring
+// regressions beyond one wrap / large leaps.
+static double RelSeconds(uint64_t ts, uint64_t anchor) {
+    if (ts >= anchor) {
+        uint64_t d = ts - anchor;
+        // ignore absurd jumps (> 30s on either axis) — reconnect/discontinuity
+        if (d > 30ULL * 90000ULL && d > 30ULL * 48000ULL) return -1.0;
+        return (double)d;
+    }
+    // 32-bit RTP wrap: ts wrapped past 2^32.
+    uint64_t wrapped = (0x100000000ULL - anchor) + ts;
+    if (wrapped > 0x100000000ULL) return -1.0;
+    return (double)wrapped;
+}
+
 - (void)noteVideoPresented:(uint64_t)videoRTPTS {
+    if (videoRTPTS == 0) return;
     pthread_mutex_lock(&_lock);
-    if (!_haveVideo) { _videoTS = videoRTPTS; _haveVideo = YES; }
-    else _videoTS = videoRTPTS;
+    if (!_haveVideo) { _videoAnchor = videoRTPTS; _haveVideo = YES; }
+    double sec = RelSeconds(videoRTPTS, _videoAnchor) / 90000.0;
+    if (sec >= 0) _videoRel = sec;
     [self recomputeLocked];
     pthread_mutex_unlock(&_lock);
 }
 
 - (void)noteAudioConsumed:(uint64_t)audioRTPTS {
+    if (audioRTPTS == 0) return;
     pthread_mutex_lock(&_lock);
-    if (!_haveAudio) { _audioTS = audioRTPTS; _haveAudio = YES; }
-    else _audioTS = audioRTPTS;
+    if (!_haveAudio) { _audioAnchor = audioRTPTS; _haveAudio = YES; }
+    double sec = RelSeconds(audioRTPTS, _audioAnchor) / 48000.0;
+    if (sec >= 0) _audioRel = sec;
     [self recomputeLocked];
     pthread_mutex_unlock(&_lock);
 }
 
-// Kept as a separate method so both note paths share one formula. Called with
-// _lock held. Convergence is deliberately slow: audio frames are 1024 samples
-// (21ms), so a hard correction is audible. We accumulate sub-frame drift and
-// only adjust when it exceeds ~half a frame.
+// Returns +N = drop N stereo frames, -N = repeat N frames, 0 = no change.
+// Atomic note+take: correction is handed out once and cleared immediately.
+- (int)noteAudioConsumedAndTakeAdjustment:(uint64_t)audioPlayRTPTS {
+    if (audioPlayRTPTS == 0) return 0;
+    pthread_mutex_lock(&_lock);
+    if (!_haveAudio) { _audioAnchor = audioPlayRTPTS; _haveAudio = YES; }
+    double sec = RelSeconds(audioPlayRTPTS, _audioAnchor) / 48000.0;
+    if (sec >= 0) _audioRel = sec;
+    [self recomputeLocked];
+    int a = _adjustFrames;
+    _adjustFrames = 0;   // never applied twice
+    if (a > 2) a = 2;
+    if (a < -2) a = -2;
+    if (a != 0) {
+        _appliedTotal += abs(a);
+        if (a < 0) _repeatTotal += -a; else _dropTotal += a;
+    }
+    pthread_mutex_unlock(&_lock);
+    return a;
+}
+
+// Called with _lock held. Recompute drift on the COMMON relative timeline.
 - (void)recomputeLocked {
     if (!_haveVideo || !_haveAudio) return;
-    double vSec = (double)_videoTS / 90000.0;
-    double aSec = (double)_audioTS / 48000.0;
-    double d = (aSec - vSec) * 1000.0;  // ms, + = audio ahead
 
-    // Reject implausible jumps (>2s) -- usually a reconnect or a timestamp
-    // discontinuity; reset the anchor on the next pair instead of correcting.
-    if (fabs(d) > 2000.0) {
+    // raw difference on relative axes (this is now a small, bounded value)
+    double diffMs = (_audioRel - _videoRel) * 1000.0;
+    if (!isfinite(diffMs) || fabs(diffMs) > 5000.0) {
+        // discontinuity: re-anchor both axes on next samples
         _haveVideo = NO; _haveAudio = NO;
         _driftMs = 0; _adjustFrames = 0;
         return;
     }
 
-    _driftMs = d;
-    // 21.33ms per AAC frame. Correct by at most one frame per callback and
-    // only beyond a 32ms deadband so jitter does not cause constant nudging.
-    int frames = 0;
-    if (d > 32.0) frames = (int)ceil((d - 32.0) / 21.33);
-    else if (d < -32.0) frames = (int)floor((d + 32.0) / 21.33);
+    // Calibration phase: learn the FIXED offset between the two RTP axes.
+    // Before this converges we do NOT correct (avoids fighting a constant).
+    if (!_calibrated) {
+        _calibSum += diffMs;
+        _calibCount++;
+        if (_calibCount >= kCalibSamples) {
+            _offsetMs = _calibSum / (double)_calibCount;
+            _calibrated = YES;
+        }
+        _driftMs = 0;
+        _adjustFrames = 0;
+        return;
+    }
+
+    // drift relative to the learned constant. Positive = audio ahead.
+    double drift = diffMs - _offsetMs;
+    _driftMs = drift;
+
+    if (fabs(drift) <= kDeadbandMs) { _adjustFrames = 0; return; }
+
+    // CORRECT SIGN: audio ahead (drift>0) => repeat frames (negative),
+    //               audio behind (drift<0) => drop frames (positive).
+    // One frame per correction, clamp small to avoid audible artifacts.
+    double overMs = fabs(drift) - kDeadbandMs;
+    int frames = (int)floor(overMs / kFrameMs);
+    if (frames < 1) frames = 1;
     if (frames > 2) frames = 2;
-    if (frames < -2) frames = -2;
-    _adjustFrames = frames;
+    _adjustFrames = (drift > 0) ? -frames : frames;
 }
 
 - (double)driftMilliseconds {
@@ -103,13 +192,24 @@
     return a;
 }
 
+- (int)consumePCMFrameAdjustment {
+    pthread_mutex_lock(&_lock);
+    int a = _adjustFrames;
+    _adjustFrames = 0;
+    pthread_mutex_unlock(&_lock);
+    return a;
+}
+
 - (NSString *)statusLine {
     pthread_mutex_lock(&_lock);
     double d = _driftMs;
-    int a = _adjustFrames;
-    BOOL v = _haveVideo, au = _haveAudio;
+    double off = _offsetMs;
+    int ap = _appliedTotal, rp = _repeatTotal, dp = _dropTotal;
+    BOOL cal = _calibrated, hv = _haveVideo, ha = _haveAudio;
     pthread_mutex_unlock(&_lock);
-    return [NSString stringWithFormat:@"sync v=%d a=%d drift=%.1fms adj=%d", v, au, d, a];
+    return [NSString stringWithFormat:
+            @"sync cal=%d v=%d a=%d drift=%.1fms off=%.1fms applied=%d(r%d/d%d)",
+            cal, hv, ha, d, off, ap, rp, dp];
 }
 
 @end
