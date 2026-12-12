@@ -24,6 +24,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import "VideoPipeline.h"
 #import "AudioPipeline.h"
+#import "PanelUI.h"
 
 #define V28_LOG_PATH_MAX 1024
 
@@ -42,32 +43,10 @@ static void V28HookLog(const char *fmt, ...) {
     fclose(fp);
 }
 
-// ---------------- Mode state ----------------
-static int g_forceMode = -1;
-static volatile int g_useOBS = 1;
-
-static int ReadForceMode(void) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) return -1;
-    char p[V28_LOG_PATH_MAX];
-    snprintf(p, sizeof(p), "%s/Documents/force_obs.txt", home);
-    FILE *fp = fopen(p, "r");
-    if (!fp) return -1;
-    char line[64] = {0};
-    int ret = -1;
-    if (fgets(line, sizeof(line), fp)) {
-        if (line[0] == '1') ret = 1;
-        else if (line[0] == '0') ret = 0;
-    }
-    fclose(fp);
-    return ret;
-}
-
-static BOOL ShouldInjectOBS(void) {
-    if (g_forceMode == 1) return YES;
-    if (g_forceMode == 0) return NO;
-    return g_useOBS ? YES : NO;
-}
+// ---------------- Mode state (owned by PanelUI) ----------------
+// v38: mode + inner-record come from the self-drawn panel's shared flags in
+// PanelUI.m. No force_obs.txt, no App-class hooking. Defaults match v37.
+#define ShouldInjectOBS() V38ShouldInjectVideo()
 
 // ---------------- Original IMP map (per class+selector) ----------------
 typedef struct { Class cls; SEL sel; IMP imp; } HookEntry;
@@ -196,9 +175,10 @@ static void V28CaptureOutput(id self, SEL _cmd, id output, CMSampleBufferRef sam
             }
         } else if (IsAudioOutput(output)) {
             // Replace mic sample buffer with OBS PCM decoded from the same RTSP stream.
+            // v38: honour the panel's inner-record switch independently of video.
             AudioPipeline *ap = [AudioPipeline sharedPipeline];
             static int16_t pcm[8192];  // up to 2048 stereo frames per callback
-            int got = [ap pullPCMInto:pcm maxBytes:(int)sizeof(pcm)];
+            int got = V38ShouldInjectAudio() ? [ap pullPCMInto:pcm maxBytes:(int)sizeof(pcm)] : 0;
             if (got > 0) {
                 int bytes = got - (got % 4);  // whole stereo s16 frames
                 CMSampleBufferRef sb = MakeAudioSampleBuffer(sampleBuffer, pcm, bytes, 2, 48000);
@@ -262,28 +242,6 @@ static void HookedSetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queu
     }
 }
 
-// ---------------- Mode setter hooks (per-class original IMP) ----------------
-typedef void (*BoolSetterIMP)(id self, SEL _cmd, BOOL v);
-
-static void HookedNet(id self, SEL _cmd, BOOL v) {
-    if (v) g_useOBS = 1; else g_useOBS = 0;
-    V28HookLog("MODE network=%d -> useOBS=%d force=%d\n", v, g_useOBS, g_forceMode);
-    IMP orig = FindOriginal(object_getClass(self), _cmd);
-    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
-}
-static void HookedAlbum(id self, SEL _cmd, BOOL v) {
-    if (v) g_useOBS = 1;
-    V28HookLog("MODE album=%d -> useOBS=%d\n", v, g_useOBS);
-    IMP orig = FindOriginal(object_getClass(self), _cmd);
-    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
-}
-static void HookedRealCam(id self, SEL _cmd, BOOL v) {
-    if (v) g_useOBS = 0;
-    V28HookLog("MODE realcam=%d -> useOBS=%d\n", v, g_useOBS);
-    IMP orig = FindOriginal(object_getClass(self), _cmd);
-    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
-}
-
 // ---------------- Install helpers ----------------
 static int ImageLoaded(const char *needle) {
     if (!needle) return 0;
@@ -301,8 +259,8 @@ static void InstallHooks(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    g_forceMode = ReadForceMode();
-    V28HookLog("=== v37 install begin forceMode=%d ===\n", g_forceMode);
+    V28HookLog("=== v38 install begin mode=%d audio=%d ===\n",
+               V38Mode(), V38AudioEnabled());
 
     @try {
         // STEP 1: video hook
@@ -338,12 +296,11 @@ static void InstallHooks(void) {
             } else V28HookLog("STEP2 AUDIO setDelegate method missing\n");
         } else V28HookLog("STEP2 AUDIO AVCaptureAudioDataOutput not found\n");
 
-        // STEP 3: mode setter hooks DISABLED in v34.
-        // Global-swizzling generic names like setRealCameraEnabled: can match
-        // UIKit/system classes with a different signature -> SIGSEGV at launch.
-        // Mode is controlled by Documents/force_obs.txt instead:
-        //   1 = OBS (default), 0 = real camera + real mic.
-        V28HookLog("STEP3 MODE setters DISABLED (use force_obs.txt)\n");
+        // STEP 3: mode setters DISABLED. Mode + inner-record are controlled
+        // by the self-drawn panel (PanelUI.m) via shared C flags. No App-class
+        // hooking (that crashed v33/v34).
+        V28HookLog("STEP3 MODE via panel mode=%d audio=%d\n",
+                   V38Mode(), V38AudioEnabled());
 
         // STEP 4: shared RTSP pipeline (video+audio on one connection)
         NSString *url = @"rtsp://192.168.0.107:8555/live/obs";
@@ -365,6 +322,11 @@ static void InstallHooks(void) {
         V28HookLog("STEP4 RTSP url=%s\n", url.UTF8String);
         [[VideoPipeline sharedPipeline] startWithURL:url];
         V28HookLog("STEP4 pipeline started OK\n");
+
+        // STEP 5: self-drawn floating control panel (pure UIKit, main queue).
+        // Never hook/enumerate Aweme classes for UI — that crashed v33/v34.
+        [PanelUI install];
+        V28HookLog("STEP5 panel install dispatched\n");
     }
     @catch (NSException *e) {
         V28HookLog("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
@@ -373,7 +335,7 @@ static void InstallHooks(void) {
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v37 wait AwemeCore ===\n");
+    V28HookLog("=== v38 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
