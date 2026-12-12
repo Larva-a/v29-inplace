@@ -328,9 +328,9 @@ static void *RTSPThreadEntry(void *arg) {
         [self resetDecoderSession];
         usleep(500000); // 0.5s backoff
     }
-    [_stateLock lock];
+    [self->_stateLock lock];
     self->_threadStarted = 0;
-    [_stateLock unlock];
+    [self->_stateLock unlock];
     V28Log("source thread exited\n");
     return NULL;
 }
@@ -1023,7 +1023,7 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
 
 - (void)tsLoop:(int)fd {
     TSDemux ts;
-    memset(&ts, 0, sizeof(ts));
+    memset((void *)&ts, 0, sizeof(ts));
     ts.videoPES = [NSMutableData data];
     ts.audioPES = [NSMutableData data];
 
