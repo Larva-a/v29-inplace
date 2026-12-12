@@ -250,6 +250,7 @@ static void VTOutputCallback(void *refCon,
     self = [super init];
     if (self) {
         _sock = -1;
+        _listenSock = -1;   // v42b: 防止首次 stopSource 误关 fd 0(stdin)
         _state = 0;
         _decodedFrames = 0;
         _imageLock = [NSLock new];
@@ -842,6 +843,8 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
         return;
     }
     if (_vtSession) {
+        // v42b: 异步帧未 drain 就 Invalidate 会 EXC_BAD_ACCESS
+        VTDecompressionSessionWaitForAsynchronousFrames(_vtSession);
         VTDecompressionSessionInvalidate(_vtSession);
         CFRelease(_vtSession);
         _vtSession = NULL;
