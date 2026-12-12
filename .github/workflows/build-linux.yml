@@ -1,4 +1,4 @@
-name: Build v33unified Linux
+name: Build v34unified Linux
 
 on:
   workflow_dispatch:
@@ -51,35 +51,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          DYLIB="$(find .theos -type f -name 'v33unified.dylib' -print -quit)"
+          DYLIB="$(find .theos -type f -name 'v34unified.dylib' -print -quit)"
           if [ -z "$DYLIB" ]; then
-            echo "v33unified.dylib not found"
+            echo "v34unified.dylib not found"
             find .theos -maxdepth 6 -type f -print || true
             exit 1
           fi
-          cp "$DYLIB" v33unified.dylib
-          ls -l v33unified.dylib
-          file v33unified.dylib || true
+          cp "$DYLIB" v34unified.dylib
+          ls -l v34unified.dylib
+          file v34unified.dylib || true
 
       - name: Publish base64 output branch
         shell: bash
         run: |
           set -euo pipefail
-          base64 -w0 v33unified.dylib > v33unified.dylib.b64
+          base64 -w0 v34unified.dylib > v34unified.dylib.b64
           git config user.name "workbuddy-bot"
           git config user.email "workbuddy-bot@users.noreply.github.com"
           git fetch origin build-output || true
           git checkout -B build-output
-          git add -f v33unified.dylib.b64
+          git add -f v34unified.dylib.b64
           if git diff --cached --quiet; then
             echo "no b64 changes"
           else
-            git commit -m "Publish built v33unified.dylib"
+            git commit -m "Publish built v34unified.dylib"
           fi
           git push --force origin build-output
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: v33unified-dylib-linux
-          path: v33unified.dylib
+          name: v34unified-dylib-linux
+          path: v34unified.dylib
