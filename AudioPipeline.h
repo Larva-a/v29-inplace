@@ -24,6 +24,14 @@
 // fewer bytes (silence should be padded by the caller) or 0.
 - (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes;
 
+// v41: sync-aware pull. Applies AVSync's frame adjustment (drop/repeat an AAC
+// frame = 1024 stereo s16 frames) and the panel's ambient-floor dither.
+//   abnoise      : 0..100 ambient dither amplitude (0 = off)
+//   echoGuardGain: 1.0 normal; <1 duck injected level (OBSNoEcho policy)
+// Returns BYTES actually written into outBuf.
+- (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes
+           abnoise:(int)abnoise echoGuardGain:(float)echoGuardGain;
+
 // RTP timestamp (48kHz) of the most recent PCM sample handed out, exposed
 // so the video side can align presentation to the audio clock.
 - (uint64_t)lastAudioRTPTS;
