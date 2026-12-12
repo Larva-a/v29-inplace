@@ -164,6 +164,7 @@ static SDPInfo *parseSDP(NSString *sdp) {
 // ---------- VideoPipeline ----------
 
 @interface VideoPipeline () {
+@public
     int _sock;
     pthread_t _thread;
     int _threadStarted;
@@ -196,12 +197,22 @@ static SDPInfo *parseSDP(NSString *sdp) {
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
+
+    // v42 source switching / USB direct
+    int   _stopFlag;
+    int   _sourceKind;     // 1 = RTSP network, 2 = USB TCP listen
+    int   _listenSock;
+    NSData *_spsData;
+    NSData *_ppsData;
 }
 - (void)decodeAccessUnit;
 - (void)setLatestImage:(CVImageBufferRef)img;
 - (void)handleRTPPacket:(unsigned char *)pkt length:(int)len;
 - (void)appendLengthPrefixed:(const unsigned char *)data length:(size_t)len;
 - (void)rtspMain;
+- (void)usbMain;
+- (void)tsLoop:(int)fd;
+- (void)ensureFormatFromSPS:(NSData *)sps pps:(NSData *)pps;
 - (void)sendRequest:(int)fd method:(NSString *)method url:(NSString *)url
             headers:(NSString *)extraHeaders cseq:(int)cseq;
 @end
@@ -257,12 +268,24 @@ static void VTOutputCallback(void *refCon,
 - (NSString *)lastError { return _lastError; }
 
 - (void)startWithURL:(NSString *)url {
+    [self startSource:url];
+}
+
+// v42: stop the old source (if any), then launch a new one. Both network and
+// USB share this single background thread slot so only one stream is ever
+// feeding the decoder/mic at a time.
+- (void)startSource:(NSString *)url {
+    NSString *captured = [url copy] ?: @"";
+    [self stopSource];
+
     [_stateLock lock];
-    if (_threadStarted) { [_stateLock unlock]; return; }
+    _rtspURL = captured;
+    _sourceKind = ([captured containsString:@"listen=1"] ||
+                   [captured hasPrefix:@"tcp-listen://"]) ? 2 : 1;
+    _stopFlag = 0;
     _threadStarted = 1;
     [_stateLock unlock];
 
-    NSString *captured = [url copy];
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -270,29 +293,45 @@ static void VTOutputCallback(void *refCon,
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         V28Log("pthread_create failed rc=%d\n", rc);
+        [_stateLock lock]; _threadStarted = 0; [_stateLock unlock];
     } else {
-        V28Log("v28 pipeline start url=%s\n", captured.UTF8String);
+        V28Log("v42 pipeline start kind=%d url=%s\n", _sourceKind, captured.UTF8String);
     }
-    // Keep the URL alive on self
-    _rtspURL = captured;
+}
+
+- (void)stopSource {
+    [_stateLock lock];
+    int wasStarted = _threadStarted;
+    _stopFlag = 1;
+    if (_sock >= 0) { shutdown(_sock, SHUT_RDWR); close(_sock); _sock = -1; }
+    if (_listenSock >= 0) { shutdown(_listenSock, SHUT_RDWR); close(_listenSock); _listenSock = -1; }
+    [_stateLock unlock];
+    if (!wasStarted) return;
+    for (int i = 0; i < 40 && _threadStarted; i++) usleep(50000); // up to 2s
+    [self resetDecoderSession];
+    _state = 0;
 }
 
 static void *RTSPThreadEntry(void *arg) {
     VideoPipeline *self = (__bridge VideoPipeline *)arg;
     int attempt = 0;
-    while (1) {
+    while (!self->_stopFlag) {
         @autoreleasepool {
-            V28Log("RTSP session attempt=%d\n", ++attempt);
-            [self rtspMain];
+            V28Log("source session attempt=%d kind=%d\n", ++attempt, self->_sourceKind);
+            if (self->_sourceKind == 2) [self usbMain];
+            else [self rtspMain];
         }
-        // Socket closed / timeout / stream end. The VT decoder session can get
-        // wedged after a stream of -12909 bad-data frames (it stops emitting
-        // callbacks while RTP keeps flowing). Rebuilding the session on every
-        // reconnect guarantees a clean decoder state. Keep _latestImage so the
-        // camera shows the last frame (no black) during the gap.
+        if (self->_stopFlag) break;
+        // Socket closed / timeout / stream end. Rebuilding on every reconnect
+        // guarantees a clean decoder state; keep _latestImage so the camera
+        // shows the last frame (no black) during the gap.
         [self resetDecoderSession];
         usleep(500000); // 0.5s backoff
     }
+    [_stateLock lock];
+    self->_threadStarted = 0;
+    [_stateLock unlock];
+    V28Log("source thread exited\n");
     return NULL;
 }
 
@@ -338,6 +377,10 @@ static void *RTSPThreadEntry(void *arg) {
         return;
     }
     _sock = fd;
+    // v42: let a blocked recv return once per second so source switching can
+    // tear this thread down promptly (shutdown() alone is not reliable on iOS).
+    struct timeval rcvto = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvto, sizeof(rcvto));
     V28Log("RTSP connected\n");
 
     int cseq = 1;
@@ -384,31 +427,12 @@ static void *RTSPThreadEntry(void *arg) {
         return;
     }
 
-    // Build format description from SPS/PPS (AVCC, 4-byte NAL length)
-    if (!_fmtDesc) {
-        const uint8_t *ps[2] = { sdp.sps.bytes, sdp.pps.bytes };
-        size_t sizes[2] = { sdp.sps.length, sdp.pps.length };
-        OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-            NULL, 2, ps, sizes, 4, &_fmtDesc);
-        V28Log("VT format desc status=%d desc=%p\n", (int)st, _fmtDesc);
-        if (st != noErr || !_fmtDesc) { _lastError = @"fmt_desc_fail"; close(fd); return; }
-    }
-
-    // VideoToolbox decode session
-    if (!_vtSession) {
-        NSDictionary *dst = @{
-            (__bridge id)kCVPixelBufferPixelFormatTypeKey:
-                @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-        };
-        VTDecompressionOutputCallbackRecord cb;
-        cb.decompressionOutputCallback = VTOutputCallback;
-        cb.decompressionOutputRefCon = (__bridge void *)self;
-        OSStatus st = VTDecompressionSessionCreate(
-            NULL, _fmtDesc, NULL,
-            (__bridge CFDictionaryRef)dst,
-            &cb, &_vtSession);
-        V28Log("VT session create status=%d session=%p\n", (int)st, _vtSession);
-        if (st != noErr || !_vtSession) { _lastError = @"vt_session_fail"; close(fd); return; }
+    // v42: shared format/session setup (also used by the USB MPEG-TS path).
+    [self ensureFormatFromSPS:sdp.sps pps:sdp.pps];
+    if (!_fmtDesc || !_vtSession) {
+        _lastError = @"fmt_desc_fail";
+        close(fd);
+        return;
     }
 
     // SETUP (video track, interleaved 0-1)
@@ -690,8 +714,14 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
         if (marker) { _curRTPTS = ts; _haveRTPTS = YES; }
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
     } else {
-        // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
-        if (nalType == 7 || nalType == 8) return;
+        // Single complete NALU (IDR/slice). v42: in-band parameter sets can
+        // also arrive on RTP; keep the decoder if they change.
+        if (nalType == 7 || nalType == 8) {
+            NSData *set = [NSData dataWithBytes:payload length:payloadLen];
+            if (nalType == 7) _spsData = set; else _ppsData = set;
+            if (_spsData && _ppsData) [self ensureFormatFromSPS:_spsData pps:_ppsData];
+            return;
+        }
         if (isBSlice(payload, payloadLen)) return; // drop non-reference B slice
         if (nalType == 5) _auHasIDR = YES;
         [self appendLengthPrefixed:payload length:payloadLen];
@@ -794,6 +824,265 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
                    _decodedFrames, (unsigned long)sampleSize);
         }
     }
+}
+
+// ---------------- v42 shared format setup / USB MPEG-TS -------------------
+- (void)ensureFormatFromSPS:(NSData *)sps pps:(NSData *)pps {
+    if (!sps || !pps || sps.length == 0 || pps.length == 0) return;
+    NSData *newSPS = [sps copy], *newPPS = [pps copy];
+    if (_fmtDesc && _vtSession && [_spsData isEqualToData:newSPS] && [_ppsData isEqualToData:newPPS]) return;
+
+    const uint8_t *ps[2] = { newSPS.bytes, newPPS.bytes };
+    size_t sizes[2] = { newSPS.length, newPPS.length };
+    CMVideoFormatDescriptionRef newDesc = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        NULL, 2, ps, sizes, 4, &newDesc);
+    if (st != noErr || !newDesc) {
+        V28Log("VT format desc ERR=%d\n", (int)st);
+        return;
+    }
+    if (_vtSession) {
+        VTDecompressionSessionInvalidate(_vtSession);
+        CFRelease(_vtSession);
+        _vtSession = NULL;
+    }
+    if (_fmtDesc) CFRelease(_fmtDesc);
+    _fmtDesc = newDesc;
+    _spsData = newSPS;
+    _ppsData = newPPS;
+
+    NSDictionary *dst = @{
+        (__bridge id)kCVPixelBufferPixelFormatTypeKey:
+            @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+    };
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = VTOutputCallback;
+    cb.decompressionOutputRefCon = (__bridge void *)self;
+    st = VTDecompressionSessionCreate(NULL, _fmtDesc, NULL,
+                                      (__bridge CFDictionaryRef)dst, &cb, &_vtSession);
+    V28Log("VT session create status=%d session=%p\n", (int)st, _vtSession);
+}
+
+- (void)ingestAnnexBNalu:(const uint8_t *)nal length:(size_t)len {
+    if (!nal || len < 2) return;
+    int type = nal[0] & 0x1f;
+    if (type == 7 || type == 8) {
+        NSData *set = [NSData dataWithBytes:nal length:len];
+        if (type == 7) _spsData = set; else _ppsData = set;
+        if (_spsData && _ppsData) [self ensureFormatFromSPS:_spsData pps:_ppsData];
+        return;
+    }
+    if (type == 9 || type == 6) return;    // AUD / SEI carry no picture data
+    if (isBSlice(nal, len)) { _droppedBFrames++; return; }
+    if (type == 5) _auHasIDR = YES;
+    [self appendLengthPrefixed:nal length:len];
+}
+
+- (void)finishVideoAccessUnit {
+    if (!_haveRTPTS) { _curRTPTS = 0; _haveRTPTS = YES; }
+    if (_frameData.length > 0) [self decodeAccessUnit];
+}
+
+typedef struct {
+    int pmtPID;
+    int videoPID;
+    int audioPID;
+    NSMutableData *videoPES;
+    NSMutableData *audioPES;
+    uint64_t videoPTS;
+    uint64_t audioPTS;
+} TSDemux;
+
+static inline uint64_t TSPESPTS(const uint8_t *p) {
+    if (!p || (p[6] & 0x30) == 0) return 0;
+    return (((uint64_t)(p[9]  >> 1) & 0x07) << 30) |
+           ((uint64_t)p[10] << 22) |
+           (((uint64_t)(p[11] >> 1) & 0x7f) << 15) |
+           ((uint64_t)p[12] << 7) |
+           ((uint64_t)(p[13] >> 1) & 0x7f);
+}
+
+static void TSProcessPES(VideoPipeline *vp, TSDemux *ts, int pid) {
+    NSMutableData *pes = (pid == ts->videoPID) ? ts->videoPES : ts->audioPES;
+    if (!pes || pes.length < 9) { [pes setLength:0]; return; }
+    const uint8_t *p = pes.bytes;
+    if (!(p[0] == 0 && p[1] == 0 && p[2] == 1)) { [pes setLength:0]; return; }
+    int hlen = p[8];
+    NSUInteger start = 9 + (NSUInteger)hlen;
+    if (start >= pes.length) { [pes setLength:0]; return; }
+    const uint8_t *payload = p + start;
+    NSUInteger n = pes.length - start;
+    uint64_t pts90 = (pes.length >= 14) ? TSPESPTS(p) : 0;
+
+    if (pid == ts->videoPID) {
+        // Annex-B NAL units. SPS/PPS are repeated on every keyframe by the
+        // PC helper (-bsf:v dump_extra=freq=keyframe), so this is self-starting.
+        NSUInteger i = 0, nalStart = NSNotFound;
+        for (i = 0; i + 2 < n; i++) {
+            BOOL sc3 = (payload[i] == 0 && payload[i+1] == 0 && payload[i+2] == 1);
+            BOOL sc4 = (i + 3 < n && payload[i] == 0 && payload[i+1] == 0 &&
+                        payload[i+2] == 0 && payload[i+3] == 1);
+            if (sc3 || sc4) {
+                if (nalStart != NSNotFound) {
+                    NSUInteger end = i;
+                    while (end > nalStart && payload[end-1] == 0) end--;
+                    if (end > nalStart) [vp ingestAnnexBNalu:payload+nalStart length:end-nalStart];
+                }
+                nalStart = i + (sc4 ? 4 : 3);
+                i += (sc4 ? 3 : 2);
+            }
+        }
+        if (nalStart != NSNotFound && nalStart < n) {
+            [vp ingestAnnexBNalu:payload+nalStart length:n-nalStart];
+        }
+        if (pts90) { vp->_curRTPTS = pts90; vp->_haveRTPTS = YES; }
+        [vp finishVideoAccessUnit];
+    } else {
+        // ADTS AAC frames inside the audio PES.
+        uint64_t ts48 = (uint64_t)(pts90 * 16 / 3);
+        NSUInteger i = 0;
+        while (i + 7 <= n) {
+            if (payload[i] != 0xff || (payload[i+1] & 0xf0) != 0xf0) { i++; continue; }
+            int flen = ((payload[i+3] & 0x03) << 11) | (payload[i+4] << 3) |
+                       ((payload[i+5] >> 5) & 0x07);
+            if (flen < 8 || i + (NSUInteger)flen > n) { i++; continue; }
+            [[AudioPipeline sharedPipeline] feedAACAccessUnit:payload+i+7
+                                                       length:(size_t)(flen-7) rtpTS:ts48];
+            ts48 += 1024;
+            i += (NSUInteger)flen;
+        }
+    }
+    [pes setLength:0];
+}
+
+static void TSParsePAT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
+    if (n < 12 || p[0] != 0x00) return;
+    int end = 3 + (((p[1] & 0x0f) << 8) | p[2]) - 4;
+    for (int off = 8; off + 4 <= end && off + 4 <= (int)n; off += 4) {
+        int prog = (p[off] << 8) | p[off+1];
+        int pid = ((p[off+2] & 0x1f) << 8) | p[off+3];
+        if (prog != 0) { ts->pmtPID = pid; break; }
+    }
+}
+
+static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
+    if (n < 16 || p[0] != 0x02) return;
+    int pil = ((p[10] & 0x0f) << 8) | p[11];
+    int end = 3 + (((p[1] & 0x0f) << 8) | p[2]) - 4;
+    int off = 12 + pil;
+    while (off + 5 <= end && off + 5 <= (int)n) {
+        int type = p[off];
+        int pid = ((p[off+1] & 0x1f) << 8) | p[off+2];
+        int esil = ((p[off+3] & 0x0f) << 8) | p[off+4];
+        if (type == 0x1b || type == 0x24) ts->videoPID = pid;
+        else if (type == 0x0f || type == 0x11) ts->audioPID = pid;
+        off += 5 + esil;
+    }
+}
+
+- (void)usbMain {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { _lastError = @"usb_socket_fail"; return; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8556);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(fd, 2) != 0) {
+        _lastError = @"usb_bind_fail";
+        V28Log("USB listen bind ERR errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    [_stateLock lock]; _listenSock = fd; [_stateLock unlock];
+    _state = 1;
+    V28Log("USB listening on 0.0.0.0:8556\n");
+
+    while (!_stopFlag) {
+        fd_set rset;
+        FD_ZERO(&rset); FD_SET(fd, &rset);
+        struct timeval tv = { 1, 0 };
+        int rr = select(fd + 1, &rset, NULL, NULL, &tv);
+        if (rr <= 0) continue;
+        if (_stopFlag) break;
+        int cli = accept(fd, NULL, NULL);
+        if (cli < 0) continue;
+        struct timeval rcvto = { 1, 0 };
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcvto, sizeof(rcvto));
+        V28Log("USB client connected\n");
+        [self tsLoop:cli];
+        close(cli);
+        if (_stopFlag) break;
+    }
+    close(fd);
+    [_stateLock lock]; _listenSock = -1; [_stateLock unlock];
+}
+
+- (void)tsLoop:(int)fd {
+    TSDemux ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.videoPES = [NSMutableData data];
+    ts.audioPES = [NSMutableData data];
+
+    unsigned char pkt[188];
+    size_t filled = 0;
+    int aligned = 0;
+    NSUInteger packetNo = 0;
+    while (!_stopFlag) {
+        ssize_t got = recv(fd, pkt + filled, 188 - filled, 0);
+        if (got == 0) break;
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        filled += (size_t)got;
+        if (filled < 188) continue;
+
+        if (!aligned) {
+            if (pkt[0] == 0x47) aligned = 1;
+            else {
+                memmove(pkt, pkt + 1, 187);
+                filled = 187;
+                continue;
+            }
+        }
+        if (pkt[0] != 0x47) { filled = 0; aligned = 0; continue; }
+        filled = 0;
+        packetNo++;
+
+        int pusi = (pkt[1] >> 6) & 0x01;
+        int pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+        int afc = (pkt[3] >> 4) & 0x03;
+        const uint8_t *payload = pkt + 4;
+        NSUInteger plen = 184;
+        if (afc & 2) {
+            NSUInteger alen = pkt[4];
+            payload += 1 + alen;
+            plen = (alen <= 183) ? (184 - 1 - alen) : 0;
+        }
+        if (!(afc & 1) || plen == 0) continue;
+
+        if (pid == 0) { TSParsePAT(payload, plen, &ts); continue; }
+        if (pid == ts.pmtPID) { TSParsePMT(payload, plen, &ts); continue; }
+        if (pid != ts.videoPID && pid != ts.audioPID) continue;
+
+        NSMutableData *pes = (pid == ts.videoPID) ? ts.videoPES : ts.audioPES;
+        if (pusi) {
+            TSProcessPES(self, &ts, pid);
+            [pes appendBytes:payload length:plen];
+        } else if (pes.length > 0 && pes.length < (1 << 20)) {
+            [pes appendBytes:payload length:plen];
+        }
+        if (packetNo % 2000 == 0)
+            V28Log("USB packets=%lu vpid=%d apid=%d frames=%d\n",
+                   (unsigned long)packetNo, ts.videoPID, ts.audioPID, _decodedFrames);
+    }
+    [ts.videoPES setLength:0];
+    [ts.audioPES setLength:0];
+    _state = 3;
 }
 
 - (BOOL)rebuildSessionInPlace {
