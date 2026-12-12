@@ -1,8 +1,8 @@
-Package: com.vcamstable.v28video
-Name: v28video
+Package: com.unifiedvideo.v40complete
+Name: v40complete
 Version: 0.0.1
 Architecture: iphoneos-arm
-Description: Independent RTSP video replacement for Aweme 39.9.0 / iOS 14.1
+Description: Self-contained RTSP virtual camera + mic for Aweme, no third-party runtime
 Maintainer: local
 Author: local
 Section: Development
