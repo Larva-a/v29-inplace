@@ -1,16 +1,12 @@
 //
 //  Tweak.xm
-//  v33 unified - ONE RTSP stream, ONE clock, audio+video+mode switching.
-//
-//  Video: in-place overwrite camera pixels (proven stable in v32) but ONLY
-//         in network/USB mode. In camera mode we let the REAL camera through.
-//  Audio: hook pullMicAudio, feed PCM decoded from the SAME RTSP stream so
-//         A/V are naturally synced. In network/USB mode we overwrite the mic
-//         buffer AFTER the original runs; in camera mode we leave it alone.
-//  Mode:  mirror v24 (MediaCore) panel state via its setter hooks:
-//           setNetworkSelectedThisSession: / setAlbumSelectedThisSession:
-//           setRealCameraEnabled:
-//         Override via Documents/force_obs.txt: "1"=always OBS, "0"=always real.
+//  v34 unified - ONE RTSP stream, ONE clock, audio+video+mode switching.
+//  v34 FIX: startup crash. v33's HookAllForSEL used a single global "outFirst"
+//  original IMP but replaced the method on EVERY class owning the selector;
+//  the 2nd+ class then called the 1st class's IMP with a wrong self -> crash
+//  at launch. Now each (class,selector) records its OWN original IMP and the
+//  lookup walks up the superclass chain. All install steps are @try-guarded
+//  and STEP-logged so any remaining failure is visible in aweme_v29.txt.
 //
 
 #include <objc/runtime.h>
@@ -47,9 +43,8 @@ static void V28HookLog(const char *fmt, ...) {
 }
 
 // ---------------- Mode state ----------------
-// -1 = follow v24 panel, 1 = force OBS, 0 = force real camera/mic
 static int g_forceMode = -1;
-static volatile int g_useOBS = 1;  // default OBS (current behaviour)
+static volatile int g_useOBS = 1;
 
 static int ReadForceMode(void) {
     const char *home = getenv("HOME");
@@ -74,9 +69,27 @@ static BOOL ShouldInjectOBS(void) {
     return g_useOBS ? YES : NO;
 }
 
+// ---------------- Original IMP map (per class+selector) ----------------
+typedef struct { Class cls; SEL sel; IMP imp; } HookEntry;
+#define MAX_HOOK 96
+static HookEntry g_hooks[MAX_HOOK];
+static int g_hookCount = 0;
+
+// Walk up the superclass chain: a subclass inheriting a hooked method still
+// receives our replacement IMP, but the original was recorded on its owner.
+static IMP FindOriginal(Class cls, SEL sel) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        for (int i = 0; i < g_hookCount; i++) {
+            if (g_hooks[i].cls == c && g_hooks[i].sel == sel && g_hooks[i].imp) {
+                return g_hooks[i].imp;
+            }
+        }
+    }
+    return NULL;
+}
+
 // ---------------- Video hook ----------------
 typedef void (*CaptureOutputIMP)(id self, SEL _cmd, id output, CMSampleBufferRef sb, id connection);
-
 static IMP g_origVideoIMP = NULL;
 static int g_hookCalls = 0;
 static int g_videoReplaced = 0;
@@ -108,35 +121,18 @@ static void V28CaptureOutput(id self, SEL _cmd, id output, CMSampleBufferRef sam
 }
 
 // ---------------- Audio hook ----------------
-// Type encoding from v24 binary: v64@0:8^v16I24i28q32I40I44^v48^v56
-//   pullMicAudio:(void*)buf size:(uint32)size sampleRate:(int)rate
-//   timeStamp:(int64)ts mNumberChannels:(uint32)ch numberOfFrames:(uint32)frames
-//   processedData:(void*)p7 earMonitorData:(void*)p8
-// We overwrite buf with interleaved s16 PCM AFTER the original fills it.
+// v24 type encoding: v64@0:8^v16I24i28q32I40I44^v48^v56
 typedef void (*PullMicIMP)(id self, SEL _cmd, void *buf, uint32_t size,
                            int rate, int64_t ts, uint32_t ch, uint32_t frames,
                            void *p7, void *p8);
-
-typedef struct { Class cls; IMP imp; } PMEntry;
-#define MAX_PM 32
-static PMEntry g_pm[MAX_PM];
-static int g_pmCount = 0;
-
-static IMP FindPMOriginal(Class cls) {
-    for (int i = 0; i < g_pmCount; i++) if (g_pm[i].cls == cls) return g_pm[i].imp;
-    return NULL;
-}
 
 static void V33PullMic(id self, SEL _cmd, void *buf, uint32_t size,
                        int rate, int64_t ts, uint32_t ch, uint32_t frames,
                        void *p7, void *p8) {
     static int callN = 0;
-
-    // 1) ALWAYS call original first so the app/v24 fills the buffers.
-    IMP orig = FindPMOriginal(object_getClass(self));
+    IMP orig = FindOriginal(object_getClass(self), _cmd);
     if (orig) ((PullMicIMP)orig)(self, _cmd, buf, size, rate, ts, ch, frames, p7, p8);
 
-    // 2) Only in OBS mode, overwrite the mic buffer with PCM from RTSP.
     if (ShouldInjectOBS() && buf && size > 0) {
         AudioPipeline *ap = [AudioPipeline sharedPipeline];
         int got = [ap pullPCMInto:buf maxBytes:(int)size];
@@ -153,25 +149,26 @@ static void V33PullMic(id self, SEL _cmd, void *buf, uint32_t size,
     }
 }
 
-// ---------------- v24 mode setter hooks ----------------
+// ---------------- Mode setter hooks (per-class original IMP) ----------------
 typedef void (*BoolSetterIMP)(id self, SEL _cmd, BOOL v);
-static IMP g_origNet = NULL, g_origAlbum = NULL, g_origRealCam = NULL;
 
 static void HookedNet(id self, SEL _cmd, BOOL v) {
-    if (v) g_useOBS = 1;
-    else g_useOBS = 0;
+    if (v) g_useOBS = 1; else g_useOBS = 0;
     V28HookLog("MODE network=%d -> useOBS=%d force=%d\n", v, g_useOBS, g_forceMode);
-    if (g_origNet) ((BoolSetterIMP)g_origNet)(self, _cmd, v);
+    IMP orig = FindOriginal(object_getClass(self), _cmd);
+    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
 }
 static void HookedAlbum(id self, SEL _cmd, BOOL v) {
     if (v) g_useOBS = 1;
     V28HookLog("MODE album=%d -> useOBS=%d\n", v, g_useOBS);
-    if (g_origAlbum) ((BoolSetterIMP)g_origAlbum)(self, _cmd, v);
+    IMP orig = FindOriginal(object_getClass(self), _cmd);
+    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
 }
 static void HookedRealCam(id self, SEL _cmd, BOOL v) {
     if (v) g_useOBS = 0;
     V28HookLog("MODE realcam=%d -> useOBS=%d\n", v, g_useOBS);
-    if (g_origRealCam) ((BoolSetterIMP)g_origRealCam)(self, _cmd, v);
+    IMP orig = FindOriginal(object_getClass(self), _cmd);
+    if (orig) ((BoolSetterIMP)orig)(self, _cmd, v);
 }
 
 // ---------------- Install helpers ----------------
@@ -185,8 +182,9 @@ static int ImageLoaded(const char *needle) {
     return 0;
 }
 
-// Hook every class that owns an implementation of `sel`.
-static int HookAllForSEL(SEL sel, IMP newImp, IMP *outFirst, BOOL recordMap) {
+// Hook every class that OWNS an implementation of `sel`, recording each
+// original IMP together with (class, selector). No shared single original.
+static int HookAllForSEL(SEL sel, IMP newImp) {
     int hooked = 0;
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return 0;
@@ -200,24 +198,21 @@ static int HookAllForSEL(SEL sel, IMP newImp, IMP *outFirst, BOOL recordMap) {
         if (!m) continue;
         IMP orig = method_getImplementation(m);
         if (!orig || orig == newImp) continue;
-        // Skip classes that merely inherit the method (not owners) to avoid
-        // double-hooking: check if superclass has the same IMP.
+        // Skip classes that merely inherit the method (not owners).
         Class sup = class_getSuperclass(cls);
         if (sup) {
             Method sm = class_getInstanceMethod(sup, sel);
             if (sm && method_getImplementation(sm) == orig) continue;
         }
-        if (recordMap && g_pmCount < MAX_PM) {
-            g_pm[g_pmCount].cls = cls;
-            g_pm[g_pmCount].imp = orig;
-            g_pmCount++;
+        if (g_hookCount < MAX_HOOK) {
+            g_hooks[g_hookCount].cls = cls;
+            g_hooks[g_hookCount].sel = sel;
+            g_hooks[g_hookCount].imp = orig;
+            g_hookCount++;
         }
         const char *type = method_getTypeEncoding(m);
         IMP replaced = class_replaceMethod(cls, sel, newImp, type ? type : "v@:");
-        if (replaced == orig) {
-            hooked++;
-            if (outFirst && !*outFirst) *outFirst = orig;
-        }
+        if (replaced == orig) hooked++;
     }
     free(list);
     return hooked;
@@ -228,68 +223,72 @@ static void InstallHooks(void) {
     if (done) return;
     done = 1;
     g_forceMode = ReadForceMode();
-    V28HookLog("=== v33 install begin forceMode=%d ===\n", g_forceMode);
+    V28HookLog("=== v34 install begin forceMode=%d ===\n", g_forceMode);
 
-    // Video hook
-    Class vcls = objc_getClass("IESMMCaptureKit");
-    if (vcls) {
-        SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
-        Method m = class_getInstanceMethod(vcls, sel);
-        if (m) {
-            const char *type = method_getTypeEncoding(m);
-            IMP orig = method_getImplementation(m);
-            IMP rep = class_replaceMethod(vcls, sel, (IMP)V28CaptureOutput, type);
-            if (rep && rep != (IMP)V28CaptureOutput) orig = rep;
-            g_origVideoIMP = orig;
-            V28HookLog("VIDEO swizzle cls=%s orig=%p type=%s\n", class_getName(vcls), orig, type ? type : "(nil)");
-        } else V28HookLog("VIDEO method missing\n");
-    } else V28HookLog("VIDEO IESMMCaptureKit not found\n");
+    @try {
+        // STEP 1: video hook
+        Class vcls = objc_getClass("IESMMCaptureKit");
+        if (vcls) {
+            SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
+            Method m = class_getInstanceMethod(vcls, sel);
+            if (m) {
+                const char *type = method_getTypeEncoding(m);
+                IMP orig = method_getImplementation(m);
+                IMP rep = class_replaceMethod(vcls, sel, (IMP)V28CaptureOutput, type);
+                if (rep && rep != (IMP)V28CaptureOutput) orig = rep;
+                g_origVideoIMP = orig;
+                V28HookLog("STEP1 VIDEO swizzle cls=%s orig=%p\n", class_getName(vcls), orig);
+            } else V28HookLog("STEP1 VIDEO method missing\n");
+        } else V28HookLog("STEP1 VIDEO IESMMCaptureKit not found\n");
 
-    // Audio hook on all pullMicAudio hosts
-    SEL pullSel = sel_registerName("pullMicAudio:size:sampleRate:timeStamp:mNumberChannels:numberOfFrames:processedData:earMonitorData:");
-    int ac = HookAllForSEL(pullSel, (IMP)V33PullMic, NULL, YES);
-    V28HookLog("AUDIO hooks=%d map=%d\n", ac, g_pmCount);
+        // STEP 2: audio hook on all pullMicAudio hosts
+        SEL pullSel = sel_registerName("pullMicAudio:size:sampleRate:timeStamp:mNumberChannels:numberOfFrames:processedData:earMonitorData:");
+        int ac = HookAllForSEL(pullSel, (IMP)V33PullMic);
+        V28HookLog("STEP2 AUDIO hooks=%d map=%d\n", ac, g_hookCount);
 
-    // Mode setter hooks
-    SEL ns = sel_registerName("setNetworkSelectedThisSession:");
-    SEL as = sel_registerName("setAlbumSelectedThisSession:");
-    SEL rs = sel_registerName("setRealCameraEnabled:");
-    int nc = HookAllForSEL(ns, (IMP)HookedNet, &g_origNet, NO);
-    int ac2 = HookAllForSEL(as, (IMP)HookedAlbum, &g_origAlbum, NO);
-    int rc = HookAllForSEL(rs, (IMP)HookedRealCam, &g_origRealCam, NO);
-    V28HookLog("MODE setters net=%d album=%d realcam=%d\n", nc, ac2, rc);
+        // STEP 3: mode setter hooks DISABLED in v34.
+        // Global-swizzling generic names like setRealCameraEnabled: can match
+        // UIKit/system classes with a different signature -> SIGSEGV at launch.
+        // Mode is controlled by Documents/force_obs.txt instead:
+        //   1 = OBS (default), 0 = real camera + real mic.
+        V28HookLog("STEP3 MODE setters DISABLED (use force_obs.txt)\n");
 
-    // Start shared RTSP pipeline (video+audio on one connection)
-    NSString *url = @"rtsp://192.168.0.107:8555/live/obs";
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        char p[V28_LOG_PATH_MAX];
-        snprintf(p, sizeof(p), "%s/Documents/v28_url.txt", home);
-        FILE *fp = fopen(p, "r");
-        if (fp) {
-            char line[512] = {0};
-            if (fgets(line, sizeof(line), fp)) {
-                NSString *s = [[NSString stringWithUTF8String:line]
-                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (s.length > 8 && [s hasPrefix:@"rtsp://"]) url = s;
+        // STEP 4: shared RTSP pipeline (video+audio on one connection)
+        NSString *url = @"rtsp://192.168.0.107:8555/live/obs";
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char p[V28_LOG_PATH_MAX];
+            snprintf(p, sizeof(p), "%s/Documents/v28_url.txt", home);
+            FILE *fp = fopen(p, "r");
+            if (fp) {
+                char line[512] = {0};
+                if (fgets(line, sizeof(line), fp)) {
+                    NSString *s = [[NSString stringWithUTF8String:line]
+                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (s.length > 8 && [s hasPrefix:@"rtsp://"]) url = s;
+                }
+                fclose(fp);
             }
-            fclose(fp);
         }
+        V28HookLog("STEP4 RTSP url=%s\n", url.UTF8String);
+        [[VideoPipeline sharedPipeline] startWithURL:url];
+        V28HookLog("STEP4 pipeline started OK\n");
     }
-    V28HookLog("RTSP url=%s\n", url.UTF8String);
-    [[VideoPipeline sharedPipeline] startWithURL:url];
+    @catch (NSException *e) {
+        V28HookLog("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
+    }
 }
 
 static void *V28Thread(void *arg) {
     (void)arg;
-    V28HookLog("=== v33 wait AwemeCore ===\n");
+    V28HookLog("=== v34 wait AwemeCore ===\n");
     int loaded = 0;
     for (int i = 0; i < 120; i++) {
         if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
         usleep(250000);
     }
     V28HookLog("AwemeCoreLoaded=%d\n", loaded);
-    usleep(800000);  // let v24 classes register their methods first
+    usleep(800000);
     InstallHooks();
     return NULL;
 }
