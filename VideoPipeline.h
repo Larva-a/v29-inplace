@@ -14,8 +14,17 @@
 
 + (instancetype)sharedPipeline;
 
-// Start RTSP session in background thread. url e.g. rtsp://192.168.0.107:8555/live/obs
+// Start a source in the background. Two URL forms are supported:
+//   rtsp://host:8555/live/obs          -> network (pull RTSP/TCP)
+//   tcp://0.0.0.0:8556?listen=1        -> USB direct (listen for MPEG-TS)
 - (void)startWithURL:(NSString *)url;
+- (void)startSource:(NSString *)url;
+- (void)stopSource;
+
+// v42 USB MPEG-TS feed: hand one Annex-B NALU to the existing VT decoder and
+// submit the access unit once all NALUs of a PES packet have been ingested.
+- (void)ingestAnnexBNalu:(const uint8_t *)nal length:(size_t)len;
+- (void)finishVideoAccessUnit;
 
 // In-place: copy the latest decoded RTSP frame's pixels into the given
 // pixel buffer (from the camera's original sample buffer), scaling as needed.
