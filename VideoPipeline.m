@@ -667,6 +667,7 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
             }
             [_nalBuf setLength:0];
         }
+        if (marker) { _curRTPTS = ts; _haveRTPTS = YES; }
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
     } else if (nalType == 24) {
         // STAP-A aggregation: each contained NAL is a complete NALU -> own prefix.
@@ -686,6 +687,7 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
             }
             pos += nalLen;
         }
+        if (marker) { _curRTPTS = ts; _haveRTPTS = YES; }
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
     } else {
         // Single complete NALU (IDR/slice). SPS/PPS already in format desc.
@@ -693,6 +695,7 @@ static BOOL isBSlice(const unsigned char *nal, size_t nalLen) {
         if (isBSlice(payload, payloadLen)) return; // drop non-reference B slice
         if (nalType == 5) _auHasIDR = YES;
         [self appendLengthPrefixed:payload length:payloadLen];
+        if (marker) { _curRTPTS = ts; _haveRTPTS = YES; }
         if (marker && _frameData.length > 0) [self decodeAccessUnit];
     }
 }
