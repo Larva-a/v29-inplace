@@ -1,0 +1,39 @@
+//
+//  AudioPipeline.h
+//  v33 unified - AAC-HBR (mpeg4-generic) RTP -> PCM s16 interleaved.
+//
+//  Decodes the RTSP audio track (AAC-LC 48000Hz 2ch, ASC 0x1190) into a
+//  ring buffer of signed 16-bit interleaved PCM. The microphone hook in
+//  Tweak.xm pulls from this buffer so audio+video share ONE RTSP stream
+//  and ONE clock (RTP timestamps), which removes the A/V drift caused by
+//  running two independent pipelines (v32 video + v24 audio).
+//
+
+#import <Foundation/Foundation.h>
+
+@interface AudioPipeline : NSObject
+
++ (instancetype)sharedPipeline;
+
+// Feed one RTP packet that arrived on the audio interleaved channel.
+// pkt points at the 12-byte RTP header; len is the total packet length.
+- (void)handleRTPPacket:(const unsigned char *)pkt length:(int)len;
+
+// Pull interleaved s16 PCM into outBuf. Returns the number of BYTES written.
+// caller asks for up to maxBytes. If not enough audio is buffered, returns
+// fewer bytes (silence should be padded by the caller) or 0.
+- (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes;
+
+// RTP timestamp (48kHz) of the most recent PCM sample handed out, exposed
+// so the video side can align presentation to the audio clock.
+- (uint64_t)lastAudioRTPTS;
+
+// Reset decoder/ring on RTSP reconnect.
+- (void)resetAudio;
+
+// Diagnostics
+- (int)decodedAudioFrames;
+- (int)audioRTSPackets;
+- (NSString *)audioLastError;
+
+@end
