@@ -52,6 +52,58 @@ static volatile int      g_gen = 0;         // bumped on every start/stop; stale
 static volatile uint32_t g_underruns = 0;
 static volatile uint32_t g_totalCB = 0;
 
+// v42g: one-shot PCM dump. Writes the exact DIGITAL samples handed to the
+// speaker AudioQueue as a standard 48kHz stereo s16 WAV. This settles the
+// "hiss" question definitively:
+//   - dumped WAV is clean  -> hiss is in the speaker / acoustic path (code can't fix)
+//   - dumped WAV has hiss  -> hiss is in the digital path (I fix the code).
+#define DUMP_LIMIT_BYTES (48000 * 2 * 2 * 12)   // 12 seconds max ~2.3MB
+static FILE     *g_dumpFp = NULL;
+static uint32_t  g_dumpBytes = 0;
+
+static void dumpClose(void) {
+    if (!g_dumpFp) return;
+    if (fseek(g_dumpFp, 4, SEEK_SET) == 0) {
+        uint32_t rs = 36u + g_dumpBytes;
+        uint8_t b[4] = {(uint8_t)(rs & 0xff), (uint8_t)((rs >> 8) & 0xff),
+                        (uint8_t)((rs >> 16) & 0xff), (uint8_t)((rs >> 24) & 0xff)};
+        fwrite(b, 1, 4, g_dumpFp);
+    }
+    if (fseek(g_dumpFp, 40, SEEK_SET) == 0) {
+        uint8_t b[4] = {(uint8_t)(g_dumpBytes & 0xff), (uint8_t)((g_dumpBytes >> 8) & 0xff),
+                        (uint8_t)((g_dumpBytes >> 16) & 0xff), (uint8_t)((g_dumpBytes >> 24) & 0xff)};
+        fwrite(b, 1, 4, g_dumpFp);
+    }
+    fclose(g_dumpFp);
+    g_dumpFp = NULL;
+    AMLog("MONITOR dump CLOSE bytes=%u\n", g_dumpBytes);
+}
+
+static void dumpWrite(const void *p, UInt32 n) {
+    if (g_dumpBytes >= DUMP_LIMIT_BYTES) { dumpClose(); return; }
+    if (!g_dumpFp) {
+        const char *home = getenv("HOME");
+        char path[1024];
+        if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/v42_monitor_dump.wav", home);
+        else snprintf(path, sizeof(path), "/tmp/v42_monitor_dump.wav");
+        g_dumpFp = fopen(path, "wb");
+        if (!g_dumpFp) { AMLog("MONITOR dump OPEN FAIL\n"); return; }
+        uint8_t h[44] = {
+            'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0, 1,0, 2,0,
+            0x80,0xBB,0x00,0x00, 0x00,0xEE,0x02,0x00,
+            4,0, 16,0, 'd','a','t','a', 0,0,0,0
+        };
+        fwrite(h, 1, 44, g_dumpFp);
+        AMLog("MONITOR dump OPEN %s\n", path);
+    }
+    UInt32 room = DUMP_LIMIT_BYTES - g_dumpBytes;
+    if (n > room) n = room;
+    fwrite(p, 1, n, g_dumpFp);
+    g_dumpBytes += n;
+    if (g_dumpBytes >= DUMP_LIMIT_BYTES) dumpClose();
+}
+
 // Fade a block from/to silence. dir=+1 fade-in, dir=-1 fade-out.
 static void fadePCM(uint8_t *dst, UInt32 nBytes, int dir) {
     int16_t *s = (int16_t *)dst;
@@ -89,6 +141,9 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     if ((g_totalCB % 100) == 0) {
         AMLog("MONITOR cb=%u under=%u lastGot=%u\n", g_totalCB, g_underruns, got);
     }
+
+    // v42g: dump exactly what is about to be played, for definitive hiss diagnosis.
+    dumpWrite(buf->mAudioData, cap);
 
     if (gen != g_gen) return;                 // stop may have happened mid-read
     OSStatus st = AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
@@ -212,6 +267,7 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     // Invalidate callbacks before disposing the queue (fixes -66632).
     g_gen++;
     _starting = NO;
+    dumpClose();                              // v42g: finalize WAV header even if <12s
     [[AudioPipeline sharedPipeline] setMonitorEnabled:NO];
     if (_queue) {
         AudioQueueStop(_queue, true);
