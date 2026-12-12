@@ -1,6 +1,6 @@
 //
 //  AudioBus.h
-//  v40-complete - multi-delegate PCM distribution + echo-cancellation guard.
+//  v41-complete - multi-delegate PCM distribution + echo-cancellation guard.
 //
 //  Mirror of the proven MediaCore v24 design (VCamAudioBus / Swizzler):
 //  several AVCaptureAudioDataOutput delegates may be live at once (live
@@ -15,17 +15,17 @@
 
 #import <Foundation/Foundation.h>
 
-typedef NS_ENUM(NSInteger, V40AudioPolicy) {
-    V40AudioPolicyRealMic = 0,   // pass the app's original mic buffer unchanged
-    V40AudioPolicyOBS      = 1,  // replace with OBS PCM from AudioPipeline
-    V40AudioPolicyOBSNoEcho = 2, // replace with OBS PCM + duck original mic to near-silence
+typedef NS_ENUM(NSInteger, V41AudioPolicy) {
+    V41AudioPolicyRealMic = 0,   // pass the app's original mic buffer unchanged
+    V41AudioPolicyOBS      = 1,  // replace with OBS PCM from AudioPipeline
+    V41AudioPolicyOBSNoEcho = 2, // replace with OBS PCM + duck original mic to near-silence
 };
 
 @interface AudioBus : NSObject
 
 + (instancetype)shared;
 
-@property (nonatomic, assign) V40AudioPolicy policy;
+@property (nonatomic, assign) V41AudioPolicy policy;
 
 // Register/unregister a live audio delegate output. Returns a token used to
 // unregister. Registration is idempotent per (delegate, output) pair.
