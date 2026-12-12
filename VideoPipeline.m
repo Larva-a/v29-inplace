@@ -19,6 +19,8 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -468,13 +470,35 @@ static void *RTSPThreadEntry(void *arg) {
     V28Log("RTSP PLAYING, entering RTP loop\n");
 
     // RTP over TCP interleaved loop
+    // v36: MediaMTX closes an RTSP session that sees no RTSP request for
+    // ~30-60s even while RTP keeps flowing. Send GET_PARAMETER every 10s from
+    // THIS thread (single-threaded: no read/write race) using select timeout.
     unsigned char hdr4[4];
     size_t rtpCount = 0, badHdr = 0;
     uint64_t lastGen = _imageGeneration;
     size_t lastGenRtpCount = 0;
+    time_t lastKA = time(NULL);
+    int kaCseq = cseq;
     while (1) {
+        // v36: send GET_PARAMETER every 10s regardless of data flow (RTP data
+        // alone does not count as an RTSP request for MediaMTX's session
+        // timeout). Checked on every iteration; cheap time() call.
+        time_t now = time(NULL);
+        if (now - lastKA >= 10) {
+            lastKA = now;
+            NSString *ka = [NSString stringWithFormat:
+                @"GET_PARAMETER %@ RTSP/1.0\r\nCSeq: %d\r\nSession: %@\r\n\r\n",
+                url, ++kaCseq, session];
+            const char *ks = ka.UTF8String;
+            ssize_t kn = send(fd, ks, strlen(ks), 0);
+            V28Log("RTSP keepalive sent cseq=%d bytes=%zd\n", kaCseq, kn);
+        }
         if (readExact(fd, hdr4, 4) != 0) { V28Log("RTP loop: socket closed\n"); break; }
         if (hdr4[0] != '$') {
+            // v36: this is an RTSP reply (e.g. our keepalive response).
+            // Consume the whole header so it doesn't desync the RTP stream.
+            char *rh = readRTSPHeader(fd, &used, 65536);
+            if (rh) { free(rh); badHdr = 0; continue; }
             badHdr++;
             if (badHdr > 16) { V28Log("RTP loop: too many bad headers, quit\n"); break; }
             continue;
