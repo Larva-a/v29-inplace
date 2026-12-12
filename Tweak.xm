@@ -1,6 +1,6 @@
 //
 //  Tweak.xm
-//  v40-complete - self-contained virtual camera + mic for Aweme (iOS 14.1).
+//  v41-complete - self-contained virtual camera + mic for Aweme (iOS 14.1).
 //
 //  Everything in this dylib is our own implementation. No third-party runtime,
 //  no license server, no global class enumeration. Design rules inherited from
@@ -30,16 +30,18 @@
 #import "AudioPipeline.h"
 #import "AVSync.h"
 #import "AudioBus.h"
-#import "V40Core.h"
+#import "V41Core.h"
 #import "PanelUI.h"
+#import "VisualFX.h"
+#import "PlatformAdapter.h"
 
-#define V40_LOG_PATH_MAX 1024
+#define V41_LOG_PATH_MAX 1024
 
-static void V40Log(const char *fmt, ...) {
+static void V41Log(const char *fmt, ...) {
     const char *home = getenv("HOME");
-    char path[V40_LOG_PATH_MAX];
-    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/aweme_v40.txt", home);
-    else snprintf(path, sizeof(path), "/tmp/aweme_v40.txt");
+    char path[V41_LOG_PATH_MAX];
+    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/aweme_v41.txt", home);
+    else snprintf(path, sizeof(path), "/tmp/aweme_v41.txt");
     FILE *fp = fopen(path, "a");
     if (!fp) return;
     va_list ap; va_start(ap, fmt);
@@ -151,45 +153,63 @@ static int g_hookCalls = 0;
 static int g_videoReplaced = 0;
 static int g_audioReplaced = 0;
 
-static void V40CaptureOutput(id self, SEL _cmd, id output,
+static void V41CaptureOutput(id self, SEL _cmd, id output,
                              CMSampleBufferRef sb, id connection) {
     g_hookCalls++;
     CMSampleBufferRef pass = sb;
 
     if (sb) {
         if (IsVideoOutput(output)) {
-            if (V40ShouldInjectVideo()) {
+            if (V41ShouldInjectVideo()) {
                 VideoPipeline *vp = [VideoPipeline sharedPipeline];
                 CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
                 if (pb && [vp copyLatestFrameIntoPixelBuffer:pb]) {
                     g_videoReplaced++;
+                    // v41: apply panel visual effects IN PLACE on this buffer
+                    // (mirror / rotate / luma noise / frame jitter). All are
+                    // no-ops at their neutral values.
+                    V41FXApplyPixel(pb, V41Rotate(), V41Mirror(),
+                                    V41Noise(), V41Jitter(), (uint64_t)g_videoReplaced);
                     // Report the video clock position after a real in-place write.
                     [[AVSync shared] noteVideoPresented:[vp latestFrameRTPTS]];
                 }
                 if (g_videoReplaced <= 5 || g_videoReplaced % 150 == 0) {
-                    V40Log("VIDEO call=%d inplaced=%d decoded=%d state=%d\n",
-                           g_hookCalls, g_videoReplaced, [vp decodedFrameCount], [vp rtspState]);
+                    V41Log("VIDEO call=%d inplaced=%d decoded=%d state=%d rot=%d mir=%d nz=%d jt=%d\n",
+                           g_hookCalls, g_videoReplaced, [vp decodedFrameCount], [vp rtspState],
+                           V41Rotate(), V41Mirror(), V41Noise(), V41Jitter());
                 }
             }
         } else if (IsAudioOutput(output)) {
             // Central policy from AudioBus: real mic / OBS / OBS with echo guard.
             AudioBus *bus = [AudioBus shared];
-            V40AudioPolicy policy = [bus policy];
+            V41AudioPolicy policy = [bus policy];
             int got = 0;
             static int16_t pcm[8192];
-            if (policy == V40AudioPolicyOBS || policy == V40AudioPolicyOBSNoEcho) {
-                got = [[AudioPipeline sharedPipeline] pullPCMInto:pcm maxBytes:(int)sizeof(pcm)];
+            // v41: AudioBus registers every live delegate (real multi-delegate
+            // visibility). Injection stays on for every audio output — gating
+            // by isLiveStreamDelegate is only a NAME HEURISTIC and would mute
+            // real-stream audio on platforms whose delegate class name differs
+            // (Douyin/WeChat/Kuaishou), so we never use it as a hard gate.
+            // The live flag is logged for diagnostics only.
+            [bus registerDelegate:self output:output];
+            BOOL live = [bus isLiveStreamDelegate:self];
+            BOOL shouldReplace = (policy == V41AudioPolicyOBS ||
+                                  policy == V41AudioPolicyOBSNoEcho);
+            if (shouldReplace) {
+                float guard = (policy == V41AudioPolicyOBSNoEcho) ? [bus echoGuardGain] : 1.0f;
+                got = [[AudioPipeline sharedPipeline] pullPCMInto:pcm maxBytes:(int)sizeof(pcm)
+                                                          abnoise:V41Abnoise()
+                                                   echoGuardGain:guard];
             }
             if (got > 0) {
                 int bytes = got - (got % 4);  // whole stereo s16 frames
                 CMSampleBufferRef audioSB = MakeAudioSampleBuffer(sb, pcm, bytes, 2, 48000);
                 if (audioSB) { pass = audioSB; g_audioReplaced++; }
             }
-            [[AudioBus shared] registerDelegate:self output:output];
             if (g_audioReplaced <= 5 || g_audioReplaced % 300 == 0 || g_hookCalls % 600 == 0) {
-                V40Log("AUDIO call=%d replaced=%d got=%d policy=%d delegates=%d drift=%.1fms\n",
-                       g_hookCalls, g_audioReplaced, got, (int)policy,
-                       [[AudioBus shared] activeDelegateCount], [[AVSync shared] driftMilliseconds]);
+                V41Log("AUDIO call=%d replaced=%d got=%d policy=%d live=%d delegates=%d drift=%.1fms abn=%d\n",
+                       g_hookCalls, g_audioReplaced, got, (int)policy, live,
+                       [bus activeDelegateCount], [[AVSync shared] driftMilliseconds], V41Abnoise());
             }
         }
     }
@@ -210,19 +230,50 @@ static void InstallCaptureOutputOnDelegate(id delegate) {
     if (!cls) return;
     SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { V40Log("AUDIO delegate %s has no captureOutput\n", class_getName(cls)); return; }
+    if (!m) { V41Log("AUDIO delegate %s has no captureOutput\n", class_getName(cls)); return; }
     IMP orig = method_getImplementation(m);
-    if (!orig || orig == (IMP)V40CaptureOutput) return;
+    if (!orig || orig == (IMP)V41CaptureOutput) return;
     RecordOriginal(cls, sel, orig);
-    method_setImplementation(m, (IMP)V40CaptureOutput);
+    method_setImplementation(m, (IMP)V41CaptureOutput);
     g_audioDelegateHooked = 1;
-    V40Log("AUDIO delegate hooked class=%s orig=%p\n", class_getName(cls), orig);
+    V41Log("AUDIO delegate hooked class=%s orig=%p\n", class_getName(cls), orig);
 }
 
 static void HookedSetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
     InstallCaptureOutputOnDelegate(delegate);
     if (g_origSetAudioDelegate)
         ((SetAudioDelegateIMP)g_origSetAudioDelegate)(self, _cmd, delegate, queue);
+}
+
+// ---------------- video delegate hook (non-Douyin platforms) ----------------
+// Douyin uses the private IESMMCaptureKit class directly, but Kuaishou/WeChat/
+// Xiaohongshu route video through the SYSTEM AVCaptureVideoDataOutput delegate.
+// We hook setSampleBufferDelegate:queue: and install the same capture callback
+// on whatever delegate object the app supplies (precise, no class enumeration).
+static IMP g_origSetVideoDelegate = NULL;
+static int g_videoDelegateHooked = 0;
+
+static void InstallCaptureOutputOnVideoDelegate(id delegate) {
+    if (!delegate || g_videoDelegateHooked) return;
+    Class cls = [delegate class];
+    if (!cls) return;
+    SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) { V41Log("VIDEO delegate %s has no captureOutput\n", class_getName(cls)); return; }
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == (IMP)V41CaptureOutput) return;
+    // Avoid clobbering the audio delegate's hook if the object is shared.
+    FindOriginal(cls, sel);
+    RecordOriginal(cls, sel, orig);
+    method_setImplementation(m, (IMP)V41CaptureOutput);
+    g_videoDelegateHooked = 1;
+    V41Log("VIDEO delegate hooked class=%s orig=%p\n", class_getName(cls), orig);
+}
+
+static void HookedSetVideoDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    InstallCaptureOutputOnVideoDelegate(delegate);
+    if (g_origSetVideoDelegate)
+        ((SetAudioDelegateIMP)g_origSetVideoDelegate)(self, _cmd, delegate, queue);
 }
 
 // ---------------- install ----------------
@@ -240,22 +291,43 @@ static void InstallHooks(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    V40Log("=== v40 install begin ===\n");
+    V41Platform plat = V41DetectPlatform();
+    V41Log("=== v41 install begin platform=%s ===\n", V41PlatformName(plat));
     @try {
-        // STEP 1: video hook (precise class lookup).
-        Class vcls = objc_getClass("IESMMCaptureKit");
-        if (vcls) {
-            SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
-            Method m = class_getInstanceMethod(vcls, sel);
-            if (m) {
-                const char *type = method_getTypeEncoding(m);
-                IMP orig = method_getImplementation(m);
-                IMP rep = class_replaceMethod(vcls, sel, (IMP)V40CaptureOutput, type);
-                if (rep && rep != (IMP)V40CaptureOutput) orig = rep;
-                RecordOriginal(vcls, sel, orig);
-                V40Log("STEP1 VIDEO swizzle cls=%s orig=%p\n", class_getName(vcls), orig);
-            } else V40Log("STEP1 VIDEO method missing\n");
-        } else V40Log("STEP1 VIDEO IESMMCaptureKit not found\n");
+        // STEP 1: video hook — platform-aware, always a PRECISE class lookup.
+        const char *vclsName = V41VideoHookClassName(plat);
+        Class vcls = objc_getClass(vclsName);
+        if (plat == V41PlatformDouyin) {
+            // Douyin private class receives the callback directly: swizzle it.
+            if (vcls) {
+                SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
+                Method m = class_getInstanceMethod(vcls, sel);
+                if (m) {
+                    const char *type = method_getTypeEncoding(m);
+                    IMP orig = method_getImplementation(m);
+                    IMP rep = class_replaceMethod(vcls, sel, (IMP)V41CaptureOutput, type);
+                    if (rep && rep != (IMP)V41CaptureOutput) orig = rep;
+                    RecordOriginal(vcls, sel, orig);
+                    V41Log("STEP1 VIDEO swizzle cls=%s orig=%p\n", class_getName(vcls), orig);
+                } else V41Log("STEP1 VIDEO method missing\n");
+            } else V41Log("STEP1 VIDEO IESMMCaptureKit not found\n");
+        } else {
+            // Kuaishou/WeChat/XHS/unknown: hook the system output's delegate
+            // setter so we can install our callback on the app-supplied delegate.
+            if (vcls) {
+                SEL asel = sel_registerName("setSampleBufferDelegate:queue:");
+                Method am = class_getInstanceMethod(vcls, asel);
+                if (am) {
+                    const char *atype = method_getTypeEncoding(am);
+                    IMP aorig = method_getImplementation(am);
+                    IMP arep = class_replaceMethod(vcls, asel, (IMP)HookedSetVideoDelegate, atype);
+                    if (arep && arep != (IMP)HookedSetVideoDelegate) aorig = arep;
+                    g_origSetVideoDelegate = aorig;
+                    V41Log("STEP1 VIDEO delegate-setter hooked cls=%s orig=%p\n",
+                           class_getName(vcls), aorig);
+                } else V41Log("STEP1 VIDEO delegate-setter method missing\n");
+            } else V41Log("STEP1 VIDEO class %s not found\n", vclsName);
+        }
 
         // STEP 2: audio delegate hook.
         Class acls = objc_getClass("AVCaptureAudioDataOutput");
@@ -268,31 +340,37 @@ static void InstallHooks(void) {
                 IMP arep = class_replaceMethod(acls, asel, (IMP)HookedSetAudioDelegate, atype);
                 if (arep && arep != (IMP)HookedSetAudioDelegate) aorig = arep;
                 g_origSetAudioDelegate = aorig;
-                V40Log("STEP2 AUDIO setDelegate hooked cls=%s orig=%p\n", class_getName(acls), aorig);
-            } else V40Log("STEP2 AUDIO setDelegate method missing\n");
-        } else V40Log("STEP2 AUDIO AVCaptureAudioDataOutput not found\n");
+                V41Log("STEP2 AUDIO setDelegate hooked cls=%s orig=%p\n", class_getName(acls), aorig);
+            } else V41Log("STEP2 AUDIO setDelegate method missing\n");
+        } else V41Log("STEP2 AUDIO AVCaptureAudioDataOutput not found\n");
 
         // STEP 3: shared RTSP session (video ch0 + audio ch2, one connection).
-        [[V40Core shared] start];
-        V40Log("STEP3 session started url=%s\n", [[[V40Core shared] resolveURL] UTF8String]);
+        [[V41Core shared] start];
+        V41Log("STEP3 session started url=%s\n", [[[V41Core shared] resolveURL] UTF8String]);
 
         // STEP 4: self-drawn floating panel (pure UIKit).
         [PanelUI install];
-        V40Log("STEP4 panel install dispatched\n");
+        V41Log("STEP4 panel install dispatched\n");
     } @catch (NSException *e) {
-        V40Log("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
+        V41Log("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
     }
 }
 
-static void *V40Thread(void *arg) {
+static void *V41Thread(void *arg) {
     (void)arg;
-    V40Log("=== v40 wait AwemeCore ===\n");
+    V41Platform plat = V41DetectPlatform();
+    const char *needle = V41WaitImageNeedle(plat);
+    V41Log("=== v41 detect platform=%s wait='%s' ===\n", V41PlatformName(plat), needle);
     int loaded = 0;
-    for (int i = 0; i < 120; i++) {
-        if (ImageLoaded("AwemeCore")) { loaded = 1; break; }
-        usleep(250000);
+    if (needle && needle[0]) {
+        for (int i = 0; i < 120; i++) {
+            if (ImageLoaded(needle)) { loaded = 1; break; }
+            usleep(250000);
+        }
+    } else {
+        loaded = 1;  // unknown app: install after a fixed delay
     }
-    V40Log("AwemeCoreLoaded=%d\n", loaded);
+    V41Log("HostImageLoaded=%d\n", loaded);
     usleep(800000);
     InstallHooks();
     return NULL;
@@ -300,6 +378,6 @@ static void *V40Thread(void *arg) {
 
 %ctor {
     pthread_t t;
-    if (pthread_create(&t, NULL, V40Thread, NULL) == 0) pthread_detach(t);
-    else V40Log("THREAD_CREATE_FAILED\n");
+    if (pthread_create(&t, NULL, V41Thread, NULL) == 0) pthread_detach(t);
+    else V41Log("THREAD_CREATE_FAILED\n");
 }
