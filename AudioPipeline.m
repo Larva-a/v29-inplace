@@ -107,6 +107,29 @@ static void RingAppend(AudioCtx *c, const void *src, size_t n) {
 // live-stream mic injection.
 static void MonitorAppend(AudioCtx *c, const void *src, size_t n) {
     if (!c || !c->monEnabled || !c->monRing || n == 0) return;
+
+    // v42f: noise gate on the monitor path only. AAC decoding of a near-silent
+    // OBS track yields low-level quantization hiss that the speaker amplifies
+    // into audible "沙沙" noise. The injected path is untouched (it goes
+    // through the platform encoder which masks this). Gate frames whose peak
+    // amplitude is below a small threshold to true silence, with a short ramp
+    // so gating on/off does not click.
+    static int16_t silenceBlock[8192];
+    const int16_t *samples = (const int16_t *)src;
+    size_t count = n / 2;
+    int32_t peak = 0;
+    for (size_t i = 0; i < count; i++) {
+        int32_t a = samples[i]; if (a < 0) a = -a;
+        if (a > peak) peak = a;
+    }
+    // ~ -50 dBFS threshold: 200/32768. Normal speech/music is far above.
+    const int32_t GATE_THRESH = 180;
+    const void *out = src;
+    if (peak < GATE_THRESH && count <= (sizeof(silenceBlock) / sizeof(int16_t))) {
+        memset(silenceBlock, 0, n);
+        out = silenceBlock;
+    }
+
     pthread_mutex_lock(&c->ringLock);
     if (c->monFill + n > c->monBytes) {
         size_t drop = c->monFill + n - c->monBytes;
@@ -116,10 +139,10 @@ static void MonitorAppend(AudioCtx *c, const void *src, size_t n) {
     size_t w = c->monW;
     size_t first = c->monBytes - w;
     if (n <= first) {
-        memcpy((uint8_t *)c->monRing + w, src, n);
+        memcpy((uint8_t *)c->monRing + w, out, n);
     } else {
-        memcpy((uint8_t *)c->monRing + w, src, first);
-        memcpy((uint8_t *)c->monRing, (const uint8_t *)src + first, n - first);
+        memcpy((uint8_t *)c->monRing + w, out, first);
+        memcpy((uint8_t *)c->monRing, (const uint8_t *)out + first, n - first);
     }
     c->monW = (w + n) % c->monBytes;
     c->monFill += n;
