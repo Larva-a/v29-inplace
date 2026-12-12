@@ -15,6 +15,7 @@
 
 #import "AudioPipeline.h"
 #import "AVSync.h"
+#import "VisualFX.h"
 
 #import <AudioToolbox/AudioToolbox.h>
 
@@ -55,6 +56,14 @@ typedef struct {
     pthread_mutex_t ringLock;
 
     uint64_t lastTS;
+    // v41 sync: PLAY cursor on the 48kHz audio axis. baseTS is the RTP ts of
+    // the first PCM sample ever written; consumedBytes counts bytes actually
+    // handed to the mic hook. playTS = baseTS + consumedBytes/4 (s16 stereo,
+    // 4 bytes = 1 sample = 1 tick @48kHz). This is what must be compared to
+    // the video presentation ts — NOT lastTS (the newest decoded frame).
+    uint64_t baseTS;
+    BOOL     baseTSSet;
+    uint64_t consumedBytes;
     int decodedFrames;
     int rtpPackets;
     int convErrors;
@@ -243,6 +252,9 @@ static void BuildADTS(uint8_t h[7], int payloadLen) {
 static void DecodeAU(AudioCtx *c, const uint8_t *au, size_t auLen, uint64_t rtpTS) {
     if (!c->stream || auLen == 0 || auLen > 8192) return;
     c->lastTS = rtpTS;
+    // First AU's RTP ts anchors the PLAY axis. Decoded PCM is appended to the
+    // ring in AU order, so the first bytes played correspond to this ts.
+    if (!c->baseTSSet) { c->baseTS = rtpTS; c->baseTSSet = YES; }
     uint8_t frame[7 + 8192];
     BuildADTS(frame, (int)auLen);
     memcpy(frame + 7, au, auLen);
@@ -347,11 +359,41 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     HandleAudioPayload(pkt + offset, len - offset, ts);
 }
 
-- (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes {
+// v41 CORRECTED sync pull.
+//  * The ts reported to AVSync is the PLAY cursor (baseTS + consumedBytes/4),
+//    i.e. the media time of the audio we are about to hand to the mic — not
+//    the newest decoded frame (lastTS).
+//  * adj>0 (audio behind) -> DROP a frame: skip ring bytes AND advance the
+//    consumed counter, so the play cursor jumps forward to catch the video.
+//  * adj<0 (audio ahead)  -> REPEAT a frame: output extra bytes copied from
+//    the previous frame but do NOT advance the consumed counter, so the play
+//    cursor stalls and video catches up.
+//  * Whole AAC frames only (4096B = 21.33ms), at most one per callback.
+- (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes
+           abnoise:(int)abnoise echoGuardGain:(float)echoGuardGain {
     AudioCtx *c = gCtx;
     if (!c || !c->ring || !outBuf || maxBytes <= 0) return 0;
+
+    const int AAC_FRAME_BYTES = 4096;  // 1024 stereo s16 frames @48kHz
+
+    // --- PLAY cursor BEFORE this pull = media time of the audio we're about
+    // to emit. Anchor on baseTS (first decoded AU). 4 bytes = 1 sample = 1 tick.
+    uint64_t playTS = 0;
+    if (c->baseTSSet) playTS = c->baseTS + (uint64_t)(c->consumedBytes / 4);
+    int adj = [[AVSync shared] noteAudioConsumedAndTakeAdjustment:playTS];
+    if (adj > 1) adj = 1;
+    if (adj < -1) adj = -1;
+
     pthread_mutex_lock(&c->ringLock);
+    // DROP: consume one frame from ring without emitting; advance media time.
+    if (adj > 0 && c->ringFill >= (size_t)AAC_FRAME_BYTES) {
+        c->ringR = (c->ringR + AAC_FRAME_BYTES) % c->ringBytes;
+        c->ringFill -= AAC_FRAME_BYTES;
+        c->consumedBytes += AAC_FRAME_BYTES;   // play cursor jumps forward
+    }
     int n = (int)(c->ringFill < (size_t)maxBytes ? c->ringFill : (size_t)maxBytes);
+    // REPEAT: reserve tail room, media time for the repeat must NOT advance.
+    if (adj < 0 && n > AAC_FRAME_BYTES) n -= AAC_FRAME_BYTES;
     if (n > 0) {
         size_t r = c->ringR;
         size_t first = c->ringBytes - r;
@@ -363,15 +405,28 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         }
         c->ringR = (r + (size_t)n) % c->ringBytes;
         c->ringFill -= (size_t)n;
+        c->consumedBytes += (uint64_t)n;        // normal play advances cursor
+    }
+    // REPEAT: append a copy of the last emitted frame; consumedBytes unchanged.
+    if (adj < 0 && n >= AAC_FRAME_BYTES) {
+        memcpy((uint8_t *)outBuf + n,
+               (uint8_t *)outBuf + n - AAC_FRAME_BYTES, AAC_FRAME_BYTES);
+        n += AAC_FRAME_BYTES;
     }
     pthread_mutex_unlock(&c->ringLock);
-    if (n > 0) {
-        // Feed the sync monitor the audio clock position actually handed to
-        // the mic hook. Video side reports its frame TS in the hook after a
-        // successful in-place write; AVSync derives drift from the pair.
-        [[AVSync shared] noteAudioConsumed:c->lastTS];
-    }
+
+    // Apply panel effects in place (ambient dither + echo-guard ducking).
+    if (n > 0) V41FXApplyPCM((int16_t *)outBuf, n, abnoise, echoGuardGain);
+
+    if (adj != 0 && n > 0)
+        AOLog("AVSYNC apply adj=%d playTS=%llu out=%d drift=%.1fms\n",
+              adj, (unsigned long long)playTS, n, [[AVSync shared] driftMilliseconds]);
     return n;
+}
+
+- (int)pullPCMInto:(void *)outBuf maxBytes:(int)maxBytes {
+    // Legacy wrapper: neutral effects, no dither, no duck.
+    return [self pullPCMInto:outBuf maxBytes:maxBytes abnoise:0 echoGuardGain:1.0f];
 }
 
 - (uint64_t)lastAudioRTPTS { return gCtx ? gCtx->lastTS : 0; }
@@ -381,7 +436,10 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     if (!c) return;
     pthread_mutex_lock(&c->ringLock);
     c->ringR = 0; c->ringW = 0; c->ringFill = 0;
+    // v41 sync: re-anchor the play cursor on reconnect.
+    c->baseTSSet = NO; c->baseTS = 0; c->consumedBytes = 0;
     pthread_mutex_unlock(&c->ringLock);
+    [[AVSync shared] reset];
     if (c->conv) AudioConverterReset(c->conv);
     if (c->stream) AudioFileStreamParseBytes(c->stream, 0, NULL, kAudioFileStreamParseFlag_Discontinuity);
 }
