@@ -8,6 +8,7 @@
 
 #import "VideoPipeline.h"
 #import "AudioPipeline.h"
+#import "AVSync.h"   // v42af: video-side A/V alignment (frame hold decision)
 
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -188,6 +189,12 @@ static SDPInfo *parseSDP(NSString *sdp) {
     uint64_t _latestFrameTS;        // 90kHz RTP TS of the latest decoded frame
     uint64_t _imageGeneration;      // bumped on every NEW decoded frame
     uint64_t _lastScaledGeneration; // generation last scaled into our cache
+    // v42af: RTP TS of the frame ACTUALLY written into the camera buffer this
+    // callback. Differs from _latestFrameTS when AVSync asks us to repeat
+    // (hold) a frame. AVSync must read THIS so its video clock freezes during
+    // a hold — otherwise the A/V feedback loop breaks and never converges.
+    uint64_t _presentedFrameTS;
+    uint64_t _presentedGeneration;
     // Cache of the last OBS frame scaled to camera size. We memcpy this into
     // EVERY camera frame (each callback is a fresh pixel buffer!) so the real
     // camera never leaks through, while only doing vImage scale on new frames.
@@ -1169,13 +1176,29 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     [_imageLock lock];
     CVImageBufferRef src = _latestImage;
     uint64_t gen = _imageGeneration;
+    uint64_t srcTS = _latestFrameTS;
     if (src) CFRetain(src);
     [_imageLock unlock];
+
+    // v42af VIDEO-SIDE A/V ALIGNMENT:
+    // If AVSync says the picture is ahead of the sound, REPEAT this frame —
+    // i.e. skip the rescale below so the cache keeps the previous frame, and
+    // Step 2 copies that SAME old frame into this camera buffer. The picture
+    // holds still while the (unmodified) audio catches up. Critically, we then
+    // report the OLD frame's TS to AVSync (via latestFrameRTPTS) so its video
+    // clock freezes during the hold — that is what closes the feedback loop.
+    // We NEVER skip Step 2: every camera buffer must be written or the real
+    // camera leaks through.
+    BOOL holdFrame = NO;
+    if ([AVSync videoAlignEnabled] && gen > 0) {
+        holdFrame = [[AVSync shared] shouldRepeatVideoFrame];
+    }
 
     // Step 1: a NEW decoded frame arrived -> rescale it into our private cache
     // at the camera's resolution. This is the only expensive vImage operation,
     // done ~once per OBS frame instead of once per camera callback.
-    if (src && gen != _lastScaledGeneration) {
+    // v42af: skipped while holding a frame (cache keeps the previous frame).
+    if (!holdFrame && src && gen != _lastScaledGeneration) {
         OSType sf = CVPixelBufferGetPixelFormatType(src);
         size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
         BOOL s420 = (sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -1202,6 +1225,12 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
             CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
             if (e1 == kvImageNoError && e2 == kvImageNoError) {
                 _lastScaledGeneration = gen; // cache now holds this frame
+                // v42af: this is the frame we are now presenting. Record its
+                // TS so AVSync sees the real presented position. On a hold the
+                // rescale is skipped and these keep the previous values, which
+                // freezes the video clock exactly as intended.
+                _presentedFrameTS = srcTS;
+                _presentedGeneration = gen;
             } else {
                 V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
             }
@@ -1237,9 +1266,13 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
 }
 
 - (uint64_t)latestFrameRTPTS {
+    // v42af: report the frame ACTUALLY presented (held frame keeps its old TS),
+    // NOT the newest decoded frame. During a hold the video clock must freeze
+    // so AVSync's drift converges; reporting the newest TS would make the loop
+    // think the picture advanced and it would hold forever / never converge.
     uint64_t ts = 0;
     [_imageLock lock];
-    ts = _latestFrameTS;
+    ts = _presentedFrameTS ? _presentedFrameTS : _latestFrameTS;
     [_imageLock unlock];
     return ts;
 }
