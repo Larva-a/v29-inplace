@@ -501,6 +501,28 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     if (c->baseTSSet) playTS = c->baseTS + (uint64_t)(c->consumedBytes / 4);
     int adj = [[AVSync shared] noteAudioConsumedAndTakeAdjustment:playTS];
 
+    // v42ae: RING DIAGNOSTIC — find the structural cause of "picture fast /
+    // sound slow". This is the injection consumer (guaranteed to be called).
+    // fillMs = queued audio not yet played; if large, audio plays far behind
+    // the newest video frame (which is displayed with zero buffering) => a
+    // FIXED picture-ahead gap that drop/repeat can never converge (it just
+    // oscillates, as v42(10) proved). Log every ~2000 pulls (~42s... actually
+    // ~21ms/pull => every 2000 = ~42s), plus the first few.
+    {
+        static int s_ringLog = 0;
+        if (s_ringLog <= 5 || (s_ringLog % 2000) == 0) {
+            size_t fill = c->ringFill;
+            uint64_t latums = (uint64_t)fill / 4;                 // stereo sample frames
+            double fillMs = (double)latums / 48.0;                // @48kHz
+            AOLog("RING pull#%d fill=%zu (%.1fms) consumed=%llu baseTS=%llu playTS=%llu adj=%d\n",
+                  s_ringLog, fill, fillMs,
+                  (unsigned long long)c->consumedBytes,
+                  (unsigned long long)c->baseTS,
+                  (unsigned long long)playTS, adj);
+        }
+        s_ringLog++;
+    }
+
     // pending signed correction in bytes (+ drop, - repeat), shared across pulls
     static int s_corrRemain = 0;
     s_corrRemain += adj * 4096;
