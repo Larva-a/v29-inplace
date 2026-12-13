@@ -77,7 +77,12 @@ static UInt32  g_carryLen = 0;                // valid stereo frames in g_carry
 //   - if it jumps, apply a decaying OFFSET (not a fade-to-constant), which
 //     removes the DC step while preserving the waveform's natural shape.
 #define SEAM_FRAMES 48                        // 1ms repair window
-#define SEAM_THRESH 2500                      // ~-22dBFS: below this the join is natural speech
+// v42l: v42k's 2500 threshold was ABOVE the largest real join (dump6 max 2465),
+// so NOTHING was ever repaired — residual clicks reached the speaker. Lower to
+// 1000: repairs real steps while leaving natural speech joins (median ~200 LSB)
+// untouched. The decaying-offset repair preserves waveform texture (slope 1.09),
+// unlike v42j's fade-to-constant (0.55 = unnatural "processed" sound).
+#define SEAM_THRESH 1000                      // ~-30dBFS: natural speech joins pass through
 static int16_t g_lastFrame[2] = {0, 0};       // last played stereo frame
 static int     g_seamReady = 0;
 
