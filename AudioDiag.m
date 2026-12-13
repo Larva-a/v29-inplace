@@ -51,6 +51,20 @@ static void DiagLog(const char *fmt, ...) {
     fclose(fp);
 }
 
+// v42v: one source of truth for paths. The log and the inject dump live in the
+// SAME app-sandbox Documents dir. Both are printed at install time so the exact
+// absolute path is visible even if the log is later truncated.
+static const char *DiagHome(void) {
+    const char *h = getenv("HOME");
+    return (h && h[0]) ? h : "/tmp";
+}
+static void DiagLogFilePath(char *out, size_t cap) {
+    snprintf(out, cap, "%s/Documents/wechat_v42.txt", DiagHome());
+}
+static void DiagDumpFilePath(char *out, size_t cap) {
+    snprintf(out, cap, "%s/Documents/v42_inject_dump.wav", DiagHome());
+}
+
 // ---------------------------------------------------------------------------
 // v42t: INJECT-SIDE PCM dump. This is the ONLY signal the live viewers hear.
 // All earlier dumps were of the local SPEAKER monitor (a different path), so
@@ -63,6 +77,34 @@ static void DiagLog(const char *fmt, ...) {
 static FILE     *g_injDumpFp = NULL;
 static uint32_t  g_injDumpBytes = 0;
 static int       g_injDumpStopped = 0;
+
+// v42v: create the dump file at install time (with a valid empty WAV header)
+// so it ALWAYS exists on disk. Previously the file was only created on the
+// first inject write, so if the log got truncated or the dump path differed
+// from where the user looked, there was no way to tell. Now the file is there
+// from the moment the tweak loads; injection just appends PCM into it.
+static void injDumpPrecreate(void) {
+    char dpath[1024], lpath[1024];
+    DiagDumpFilePath(dpath, sizeof(dpath));
+    DiagLogFilePath(lpath, sizeof(lpath));
+    DiagLog("[DIAG] HOME=%s\n", DiagHome());
+    DiagLog("[DIAG] LOG  PATH=%s\n", lpath);
+    DiagLog("[DIAG] DUMP PATH=%s\n", dpath);
+    FILE *fp = fopen(dpath, "wb");
+    if (!fp) {
+        DiagLog("[DIAG] DUMP PRECREATE FAIL (cannot fopen for write)\n");
+        return;
+    }
+    uint8_t h[44] = {
+        'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 2,0,
+        0x80,0xBB,0x00,0x00, 0x00,0xEE,0x02,0x00,
+        4,0, 16,0, 'd','a','t','a', 0,0,0,0
+    };
+    fwrite(h, 1, 44, fp);
+    fclose(fp);
+    DiagLog("[DIAG] DUMP PRECREATE OK (44-byte WAV header, waiting for PCM)\n");
+}
 
 static void injDumpClose(void) {
     if (!g_injDumpFp) return;
@@ -86,10 +128,8 @@ static void injDumpWrite(const void *p, UInt32 n) {
     if (g_injDumpStopped) return;
     if (g_injDumpBytes >= INJ_DUMP_LIMIT) { g_injDumpStopped = 1; injDumpClose(); return; }
     if (!g_injDumpFp) {
-        const char *home = getenv("HOME");
         char path[1024];
-        if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/v42_inject_dump.wav", home);
-        else snprintf(path, sizeof(path), "/tmp/v42_inject_dump.wav");
+        DiagDumpFilePath(path, sizeof(path));
         g_injDumpFp = fopen(path, "wb");
         if (!g_injDumpFp) { DiagLog("[DIAG] INJECT dump OPEN FAIL\n"); return; }
         uint8_t h[44] = {
@@ -395,9 +435,14 @@ static int HookedAudioUnitRender(void *au, void *flags, const void *ts,
     } else if (bus == 0) {
         g_auRenderBusOut++;
     }
-    if (n <= 6 || n % 2000 == 0)
+    if (n <= 6 || n % 2000 == 0) {
+        char dpath[1024];
+        DiagDumpFilePath(dpath, sizeof(dpath));
         DiagLog("[DIAG] AURender call=%d bus=%u frames=%u ret=%d injCalls=%d injFrames=%d\n",
                 n, bus, frames, ret, g_injectCalls, g_injectFrames);
+        DiagLog("[DIAG] DUMP status path=%s bytes=%u stopped=%d\n",
+                dpath, g_injDumpBytes, g_injDumpStopped);
+    }
     // v42t: surface the AVSync engine state into the WECHAT log every 2000
     // renders. (The old AVSYNC apply line went to aweme_v29.txt, which is never
     // produced on WeChat — so we could never see whether correction ran.)
@@ -524,6 +569,10 @@ void V41AudioDiagInstall(void) {
     if (g_installed) return;
     g_installed = 1;
     DiagLog("\n[DIAG] ===== audio diag install (WeChat only) =====\n");
+
+    // v42v: create the dump file up-front and log every absolute path, so the
+    // user can locate it even when the log is truncated to its tail.
+    injDumpPrecreate();
 
     // v42o: cache the pipeline singleton once here (main/normal thread) so the
     // RT render callback never runs dispatch_once / +sharedPipeline.
