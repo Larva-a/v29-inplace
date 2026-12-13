@@ -165,6 +165,10 @@ typedef struct {
     UInt32 size;
     UInt32 inCh;
     AudioStreamPacketDescription pktDesc;
+    int consumed;   // v42z: one-shot guard. FillComplexBuffer may call the
+                    // input proc repeatedly to satisfy ioNumberDataPackets;
+                    // without this, the SAME AAC packet is decoded multiple
+                    // times -> duplicated 1024-frame AUs -> audible "ci-la".
 } ConvInput;
 
 static OSStatus AACInputProc(AudioConverterRef inAudioConverter,
@@ -173,11 +177,16 @@ static OSStatus AACInputProc(AudioConverterRef inAudioConverter,
                              AudioStreamPacketDescription **outASPD,
                              void *inUserData) {
     ConvInput *ci = (ConvInput *)inUserData;
-    if (!ci || !ci->data || ci->size == 0) {
+    // v42z CRITICAL: once we have handed out our single AAC packet, all
+    // subsequent calls in this FillComplexBuffer must report EOF. Otherwise
+    // the converter re-reads the same packet to fill the 4096-frame request,
+    // producing 4x duplicated PCM blocks (proven: 8 frames corr=1.0000).
+    if (!ci || ci->consumed || !ci->data || ci->size == 0) {
         *ioNumberDataPackets = 0;
         ioData->mBuffers[0].mDataByteSize = 0;
         return noErr;
     }
+    ci->consumed = 1;
     UInt32 want = *ioNumberDataPackets;
     if (want > 1) want = 1;
     ioData->mNumberBuffers = 1;
@@ -290,6 +299,15 @@ static void AFSPacketListener(void *inClientData,
             MonitorAppend(c, pcm, outBuf.mBuffers[0].mDataByteSize);
             totalSamples += frames;
             c->decodedFrames++;
+            // v42z: verify one AAC packet -> exactly 1024 output frames. If the
+            // consumed guard works, `frames` must be 1024 (not 4096). A value
+            // of 4096 means the duplicate-decode bug is still present.
+            if (c->decodedFrames <= 8 || c->decodedFrames % 500 == 0) {
+                AOLog("AUDIO dec#%d frames=%u bytes=%u pktsIn=%u\n",
+                      c->decodedFrames, (unsigned)frames,
+                      (unsigned)outBuf.mBuffers[0].mDataByteSize,
+                      (unsigned)inNumberPackets);
+            }
         } else {
             c->convErrors++;
         }
