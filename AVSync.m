@@ -54,6 +54,7 @@ static BOOL s_correctionEnabled = YES;
 
     // current signed drift and pending correction
     double _driftMs;
+    BOOL _haveDrift;      // v42ab: have a trusted (non-glitch) drift sample
     int _adjustFrames;
     int _appliedTotal;   // diagnostics: total frames corrected
     int _repeatTotal;
@@ -85,7 +86,7 @@ static BOOL s_correctionEnabled = YES;
     _haveVideo = NO; _haveAudio = NO;
     _videoRel = 0; _audioRel = 0;
     _offsetMs = 0; _calibCount = 0; _calibSum = 0; _calibrated = NO;
-    _driftMs = 0; _adjustFrames = 0;
+    _driftMs = 0; _haveDrift = NO; _adjustFrames = 0;
     _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
     pthread_mutex_unlock(&_lock);
 }
@@ -168,13 +169,17 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     if (!isfinite(diffMs) || fabs(diffMs) > 5000.0) {
         // discontinuity: re-anchor both axes on next samples
         _haveVideo = NO; _haveAudio = NO;
-        _driftMs = 0; _adjustFrames = 0;
+        _driftMs = 0; _haveDrift = NO; _adjustFrames = 0;
         return;
     }
 
     // Calibration phase: learn the FIXED offset between the two RTP axes.
     // Before this converges we do NOT correct (avoids fighting a constant).
     if (!_calibrated) {
+        // v42ab: OBS B-frames make the video RTP ts non-monotonic; a bad pair
+        // can read as |diffMs| of 1-3s. Do NOT let such outliers poison the
+        // learned offset (previously dragged it to the -40ms clamp).
+        if (fabs(diffMs) > 250.0) { _driftMs = 0; _adjustFrames = 0; return; }
         _calibSum += diffMs;
         _calibCount++;
         if (_calibCount >= kCalibSamples) {
@@ -195,6 +200,17 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
 
     // drift relative to the learned constant. Positive = audio ahead.
     double drift = diffMs - _offsetMs;
+
+    // v42ab GITCH GUARD: real A/V drift moves smoothly (a few ms per video
+    // frame). A jump of >200ms between consecutive reads is a corrupt RTP ts
+    // (B-frame reorder / keyframe discontinuity), NOT a real drift. Acting on
+    // it makes the engine issue bursts of drop/repeat -> audible clicks AND
+    // makes sync worse. Ignore the outlier; keep the last trusted drift.
+    if (_haveDrift && fabs(drift - _driftMs) > 200.0) {
+        _adjustFrames = 0;
+        return;
+    }
+    _haveDrift = YES;
     _driftMs = drift;
 
     if (fabs(drift) <= kDeadbandMs) { _adjustFrames = 0; return; }
