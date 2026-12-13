@@ -25,6 +25,14 @@ static const double kDeadbandMs = 5.0;
 // One AAC frame = 1024 samples @48k = 21.33ms.
 static const double kFrameMs = 21.3333;
 
+// v42x "v24 pure audio" mode. Default ON: no drop/repeat, ever. v24 (the
+// known-clean build) never cut the waveform — it kept each sample buffer's
+// original PTS and let the app's own timeline absorb skew. Our drop/repeat
+// correction (applied=872 per 12s on WeChat) was the source of the audible
+// splice clicks. When disabled, drift is still measured/logged, but no frames
+// are dropped or repeated, so the PCM handed to the mic stays continuous.
+static BOOL s_correctionEnabled = YES;
+
 @implementation AVSync {
     pthread_mutex_t _lock;
 
@@ -51,6 +59,9 @@ static const double kFrameMs = 21.3333;
     int _repeatTotal;
     int _dropTotal;
 }
+
++ (void)setCorrectionEnabled:(BOOL)on { s_correctionEnabled = on ? YES : NO; }
++ (BOOL)correctionEnabled { return s_correctionEnabled; }
 
 + (instancetype)shared {
     static AVSync *s = nil;
@@ -133,6 +144,13 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     // accumulator so correction converges without a 21ms hard cut.
     if (a > 2) a = 2;
     if (a < -2) a = -2;
+
+    // v42x: v24 pure-audio mode. Drift is still computed/logged above, but we
+    // hand out NO correction so the caller never drops/repeats a frame. This
+    // keeps the PCM waveform continuous (v24 behaviour); A/V alignment falls
+    // back to the preserved PTS on the sample buffers.
+    if (!s_correctionEnabled) a = 0;
+
     if (a != 0) {
         _appliedTotal += abs(a);
         if (a < 0) _repeatTotal += -a; else _dropTotal += a;
