@@ -125,8 +125,11 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     [self recomputeLocked];
     int a = _adjustFrames;
     _adjustFrames = 0;   // never applied twice
-    if (a > 2) a = 2;
-    if (a < -2) a = -2;
+    // v42p: caller applies EXACTLY this many stereo frames (a*4 bytes).
+    // Old code allowed +/-2 here but the caller dropped a whole 1024-frame
+    // AAC block per unit -> 512x overcorrection = audible 21ms click.
+    if (a > 48) a = 48;
+    if (a < -48) a = -48;
     if (a != 0) {
         _appliedTotal += abs(a);
         if (a < 0) _repeatTotal += -a; else _dropTotal += a;
@@ -174,7 +177,9 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     double overMs = fabs(drift) - kDeadbandMs;
     int frames = (int)floor(overMs / kFrameMs);
     if (frames < 1) frames = 1;
-    if (frames > 2) frames = 2;
+    // v42p: 48 frames = 1ms per correction (inaudible), still converges
+    // ~40x faster than the old 2-frame step.
+    if (frames > 48) frames = 48;
     _adjustFrames = (drift > 0) ? -frames : frames;
 }
 
