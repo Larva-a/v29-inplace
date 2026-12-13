@@ -40,6 +40,18 @@
 //   -N = repeat N stereo frames (audio ahead  -> slow down)
 - (int)noteAudioConsumedAndTakeAdjustment:(uint64_t)audioPlayRTPTS;
 
+// v42af: VIDEO-SIDE alignment. The audio waveform is NEVER cut (no drop /
+// repeat). Instead the picture is slowed by repeating a decoded frame when it
+// runs ahead of the sound. Caller (video callback) asks this once per camera
+// frame; returns YES => repeat the last frame this tick (hold), NO => present
+// the newest frame. Internally accumulates sub-frame drift so we only hold a
+// whole ~33ms frame when drift is real, avoiding per-tick oscillation.
+- (BOOL)shouldRepeatVideoFrame;
+
+// v42af: enable/disable video-side alignment (default ON; "pure" mode OFF).
++ (void)setVideoAlignEnabled:(BOOL)on;
++ (BOOL)videoAlignEnabled;
+
 // Legacy display-only probes (kept for source compatibility).
 - (double)driftMilliseconds;
 - (int)pcmFrameAdjustment;
