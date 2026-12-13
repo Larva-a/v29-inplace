@@ -189,6 +189,11 @@ static void V41CaptureOutput(id self, SEL _cmd, id output,
             V41AudioPolicy policy = [bus policy];
             int got = 0;
             static int16_t pcm[8192];
+            // v42p: keep the last good OBS block. A momentarily empty RTSP ring
+            // must never fall through to the real mic (OBS/mic alternation was
+            // audible as clicks in Douyin too).
+            static uint8_t holdPCM[8192];
+            static int holdBytes = 0;
             // v41: AudioBus registers every live delegate (real multi-delegate
             // visibility). Injection stays on for every audio output — gating
             // by isLiveStreamDelegate is only a NAME HEURISTIC and would mute
@@ -205,7 +210,15 @@ static void V41CaptureOutput(id self, SEL _cmd, id output,
                                                           abnoise:V41Abnoise()
                                                    echoGuardGain:guard];
             }
-            if (got > 0) {
+            if (got > 0 && shouldReplace) {
+                if (got > (int)sizeof(pcm)) got = (int)sizeof(pcm);
+                memcpy(holdPCM, pcm, (size_t)got);
+                holdBytes = got;
+            } else if (got <= 0 && shouldReplace && holdBytes >= 4) {
+                memcpy(pcm, holdPCM, (size_t)holdBytes);   // loop last good OBS block
+                got = holdBytes;
+            }
+            if (got > 0 && shouldReplace) {
                 int bytes = got - (got % 4);  // whole stereo s16 frames
                 CMSampleBufferRef audioSB = MakeAudioSampleBuffer(sb, pcm, bytes, 2, 48000);
                 if (audioSB) { pass = audioSB; g_audioReplaced++; }
