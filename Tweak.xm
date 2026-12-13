@@ -34,6 +34,7 @@
 #import "PanelUI.h"
 #import "VisualFX.h"
 #import "PlatformAdapter.h"
+#import "AudioDiag.h"
 
 #define V41_LOG_PATH_MAX 1024
 
@@ -356,6 +357,15 @@ static void InstallHooks(void) {
         // STEP 4: shared source session (RTSP network or USB MPEG-TS listen).
         [[V41Core shared] start];
         V41Log("STEP4 session started url=%s\n", [[[V41Core shared] resolveURL] UTF8String]);
+
+        // STEP 5 (v42n): WeChat-only audio-path diagnostic. LOG ONLY — installs
+        // probes on AudioUnitRender / AVAudioEngine / AVAudioRecorder / AVAudioSession
+        // to discover which capture API WeChat Channels actually uses. Douyin path
+        // never reaches this call, so Douyin behaviour is unchanged.
+        if (plat == V41PlatformWeChat) {
+            V41AudioDiagInstall();
+            V41Log("STEP5 audio diag installed (WeChat)\n");
+        }
     } @catch (NSException *e) {
         V41Log("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
     }
