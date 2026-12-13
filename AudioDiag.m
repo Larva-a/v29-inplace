@@ -230,6 +230,25 @@ static void AUInjectOBS(void *ioData, unsigned int frames) {
         if (got > want) got = want;                   // defensive: never overflow
         memcpy(g_holdBuf, g_obsBuf, (size_t)got);
         g_holdBytes = got;
+        // v42s: when the ring is only partially filled (0 < got < want),
+        // pad the REST of this block from the held OBS tail. Otherwise the
+        // writer below stops at availFrames and the original mic samples in
+        // the tail survive -> OBS/mic alternation inside ONE 21ms block,
+        // heard as a continuous "ci-la" friction/grit.
+        if (got < want) {
+            int off = got;
+            if (g_holdBytes >= 4) {
+                while (off < want) {
+                    int chunk = g_holdBytes;
+                    if (chunk > want - off) chunk = want - off;
+                    memcpy((uint8_t *)g_obsBuf + off, g_holdBuf, (size_t)chunk);
+                    off += chunk;
+                }
+            } else {
+                memset((uint8_t *)g_obsBuf + off, 0, (size_t)(want - off));
+            }
+            got = want;   // whole block is now OBS-only; no mic survives
+        }
     }
     int availFrames = got / 4;
     if (availFrames <= 0) return;
