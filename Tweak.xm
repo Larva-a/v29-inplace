@@ -321,6 +321,22 @@ static void InstallHooks(void) {
     done = 1;
     V41Platform plat = V41DetectPlatform();
     V41Log("=== v41 install begin platform=%s ===\n", V41PlatformName(plat));
+
+    // v42x: "v24 pure audio" mode. Default ON = NO drop/repeat (continuous
+    // waveform, clean sound like the known-good v24). Opt out by writing a
+    // file containing "0" to Documents/v24_pure_audio.txt to re-enable the
+    // A/V correction (may reintroduce splice clicks but improves sync).
+    {
+        BOOL pure = YES;
+        NSString *pf = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v24_pure_audio.txt"];
+        NSString *ps = [NSString stringWithContentsOfFile:pf encoding:NSUTF8StringEncoding error:nil];
+        ps = [ps stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([ps hasPrefix:@"0"]) pure = NO;
+        [AVSync setCorrectionEnabled:!pure];   // correction OFF when pure mode ON
+        V41Log("AUDIO MODE pure24=%d (correction=%d) file=%s\n",
+               pure ? 1 : 0, [AVSync correctionEnabled] ? 1 : 0,
+               [pf UTF8String]);
+    }
     @try {
         // STEP 1: video hook — platform-aware, always a PRECISE class lookup.
         const char *vclsName = V41VideoHookClassName(plat);
