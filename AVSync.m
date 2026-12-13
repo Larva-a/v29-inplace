@@ -33,6 +33,18 @@ static const double kFrameMs = 21.3333;
 // it does not go through AVSync). Freeze correction outside this trust band.
 static const double kMaxTrustMs = 150.0;
 
+// v42af VIDEO-SIDE alignment constants. The audio PCM is never cut. Instead
+// the picture is slowed by repeating a decoded frame when it runs ahead of
+// the sound (drift<0). A single video frame is ~33.3ms (@30fps) — much larger
+// than the ~20ms jitter — so we ACCUMULATE sub-frame picture-ahead time and
+// only repeat a whole frame when the debt reaches one frame. This avoids the
+// per-tick repeat/drop oscillation that made the audio-side engine spin with
+// a NET of ~0 (wechat_v42 (10).txt: 6568 corrections, net 48 frames).
+// Deadband absorbs the sawtooth jitter; cap bounds the debt after a stall.
+static const double kVideoDeadbandMs = 10.0;
+static const double kVideoFrameMs = 33.3333;
+static const double kVideoDebtCapMs = 200.0;
+
 // v42x "v24 pure audio" mode. Default ON: no drop/repeat, ever. v24 (the
 // known-clean build) never cut the waveform — it kept each sample buffer's
 // original PTS and let the app's own timeline absorb skew. Our drop/repeat
@@ -46,6 +58,11 @@ static const double kMaxTrustMs = 150.0;
 // Correction stays available only by writing "2" to Documents/v24_pure_audio.txt
 // for experiments; default is the clean continuous-waveform path.
 static BOOL s_correctionEnabled = NO;
+
+// v42af: video-side alignment master switch. Default ON: the picture is slowed
+// (frame repeat) to match the untouched audio, instead of cutting the PCM.
+// "pure" mode (write "1" to v24_pure_audio.txt) turns BOTH off.
+static BOOL s_videoAlignEnabled = YES;
 
 @implementation AVSync {
     pthread_mutex_t _lock;
@@ -76,10 +93,15 @@ static BOOL s_correctionEnabled = NO;
     int _appliedTotal;   // diagnostics: total frames corrected
     int _repeatTotal;
     int _dropTotal;
+    // v42af video-side alignment state
+    double _videoDebtMs;  // accumulated picture-ahead time owed as frame repeats
+    int _videoRepeats;    // diagnostics: total video frames repeated
 }
 
 + (void)setCorrectionEnabled:(BOOL)on { s_correctionEnabled = on ? YES : NO; }
 + (BOOL)correctionEnabled { return s_correctionEnabled; }
++ (void)setVideoAlignEnabled:(BOOL)on { s_videoAlignEnabled = on ? YES : NO; }
++ (BOOL)videoAlignEnabled { return s_videoAlignEnabled; }
 
 + (instancetype)shared {
     static AVSync *s = nil;
@@ -106,6 +128,7 @@ static BOOL s_correctionEnabled = NO;
     _driftMs = 0; _smoothDriftMs = 0; _haveDrift = NO; _adjustFrames = 0;
     _frozen = NO; _frozenTicks = 0;
     _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
+    _videoDebtMs = 0; _videoRepeats = 0;
     pthread_mutex_unlock(&_lock);
 }
 
@@ -154,28 +177,61 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     double sec = RelSeconds(audioPlayRTPTS, _audioAnchor) / 48000.0;
     if (sec >= 0) _audioRel = sec;
     [self recomputeLocked];
+    // v42af: AUDIO WAVEFORM IS NEVER CUT. Alignment has moved entirely to the
+    // video path (shouldRepeatVideoFrame): we repeat a VIDEO frame to let the
+    // picture wait for the sound, so the PCM stays bit-continuous — this is the
+    // root cure for the "ci-la" splice noise viewers heard. We still ran
+    // recomputeLocked above to keep drift/offset fresh for the video decision
+    // and diagnostics, but we hand out NO audio drop/repeat, ever.
     int a = _adjustFrames;
     _adjustFrames = 0;   // never applied twice
-    // v42q: unit is AAC frames (1 = 1024 sample frames = 4096B = 21.33ms).
-    // v42p wrongly treated this as sample frames and the caller applied a*4
-    // bytes -> 1024x too small, A/V drift could never converge. Restored to
-    // AAC-frame units; the caller now applies it in small steps with an
-    // accumulator so correction converges without a 21ms hard cut.
+    if (!s_correctionEnabled) {
+        pthread_mutex_unlock(&_lock);
+        return 0;
+    }
+    // Legacy audio-side correction (opt-in "2" for A/B only). Kept intact so
+    // an experiment can still compare the two approaches.
     if (a > 2) a = 2;
     if (a < -2) a = -2;
-
-    // v42x: v24 pure-audio mode. Drift is still computed/logged above, but we
-    // hand out NO correction so the caller never drops/repeats a frame. This
-    // keeps the PCM waveform continuous (v24 behaviour); A/V alignment falls
-    // back to the preserved PTS on the sample buffers.
-    if (!s_correctionEnabled) a = 0;
-
     if (a != 0) {
         _appliedTotal += abs(a);
         if (a < 0) _repeatTotal += -a; else _dropTotal += a;
     }
     pthread_mutex_unlock(&_lock);
     return a;
+}
+
+// v42af: called ONCE per camera video callback, before the pixel buffer is
+// written. Returns YES => repeat (hold) the previous decoded frame instead of
+// advancing to the newest, so the picture WAITS for the sound. The audio PCM
+// is never cut. We accumulate sub-frame picture-ahead time (_videoDebtMs) and
+// only hold a whole ~33ms frame when the lead is real and sustained — this is
+// what avoids the per-tick repeat/drop oscillation that killed the audio-side
+// engine (net ~0 after 6568 corrections). When the sound is ahead we let the
+// picture run full speed and burn any accumulated hold debt.
+- (BOOL)shouldRepeatVideoFrame {
+    pthread_mutex_lock(&_lock);
+    BOOL repeat = NO;
+    if (s_videoAlignEnabled && _calibrated && _haveVideo && _haveAudio &&
+        _haveDrift && !_frozen) {
+        double d = _smoothDriftMs;   // <0 = picture ahead of sound
+        if (d < -kVideoDeadbandMs) {
+            _videoDebtMs += (-d - kVideoDeadbandMs);   // picture ahead -> owe hold
+        } else if (d > kVideoDeadbandMs) {
+            _videoDebtMs -= (d - kVideoDeadbandMs);    // sound ahead -> burn debt
+        }
+        if (_videoDebtMs < 0) _videoDebtMs = 0;
+        if (_videoDebtMs > kVideoDebtCapMs) _videoDebtMs = kVideoDebtCapMs;
+        if (_videoDebtMs >= kVideoFrameMs) {
+            _videoDebtMs -= kVideoFrameMs;
+            repeat = YES;
+            _videoRepeats++;
+        }
+    } else {
+        _videoDebtMs = 0;   // frozen / uncalibrated / pure: no hold, drop debt
+    }
+    pthread_mutex_unlock(&_lock);
+    return repeat;
 }
 
 // Called with _lock held. Recompute drift on the COMMON relative timeline.
@@ -332,10 +388,13 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     BOOL cal = _calibrated, hv = _haveVideo, ha = _haveAudio;
     int adj = _adjustFrames;
     BOOL frz = _frozen; int ftk = _frozenTicks;
+    double vdebt = _videoDebtMs; int vrep = _videoRepeats;
+    BOOL val = s_videoAlignEnabled;
     pthread_mutex_unlock(&_lock);
     return [NSString stringWithFormat:
-            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d frz=%d/ft%d",
-            cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0, frz ? 1 : 0, ftk];
+            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d frz=%d/ft%d val=%d vrep=%d debt=%.1fms",
+            cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0, frz ? 1 : 0, ftk,
+            val ? 1 : 0, vrep, vdebt];
 }
 
 @end
