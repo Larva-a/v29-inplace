@@ -395,7 +395,7 @@ void V41AudioDiagInstall(void) {
     // v42o: cache the pipeline singleton once here (main/normal thread) so the
     // RT render callback never runs dispatch_once / +sharedPipeline.
     g_pipe = [AudioPipeline sharedPipeline];
-    DiagLog("[DIAG] pipe=%p injectEnabled=%d\n", (void *)g_pipe, V41ShouldInjectAudio());
+    DiagLog("[DIAG] pipe=%p injectEnabled=%d\n", (__bridge void *)g_pipe, V41ShouldInjectAudio());
 
     ADAuditImages();
     ADAuditClasses();
