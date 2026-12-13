@@ -24,6 +24,14 @@ static const int kCalibSamples = 20;
 static const double kDeadbandMs = 5.0;
 // One AAC frame = 1024 samples @48k = 21.33ms.
 static const double kFrameMs = 21.3333;
+// v42ad: drift beyond this is NOT a real A/V gap — real encoder-buffered skew
+// stays within tens of ms. A value of 2000-5000ms (wechat_v42 (9).txt) is a
+// FAKE drift produced when the video RTP ts stops arriving but the audio play
+// cursor keeps advancing: _videoRel freezes, _audioRel grows => diffMs ramps.
+// Acting on it makes the engine issue thousands of one-way repeats -> the
+// "ci-la" splice noise viewers hear (local monitor path is unaffected because
+// it does not go through AVSync). Freeze correction outside this trust band.
+static const double kMaxTrustMs = 150.0;
 
 // v42x "v24 pure audio" mode. Default ON: no drop/repeat, ever. v24 (the
 // known-clean build) never cut the waveform — it kept each sample buffer's
@@ -57,6 +65,8 @@ static BOOL s_correctionEnabled = YES;
     double _smoothDriftMs; // v42ac: EMA-filtered drift used for the SIGN decision
     BOOL _haveDrift;      // v42ab: have a trusted (non-glitch) drift sample
     int _adjustFrames;
+    BOOL _frozen;         // v42ad: video ts stalled or drift untrustworthy -> no drop/repeat
+    int  _frozenTicks;    // diagnostics: consecutive frozen recomputes
     int _appliedTotal;   // diagnostics: total frames corrected
     int _repeatTotal;
     int _dropTotal;
@@ -88,6 +98,7 @@ static BOOL s_correctionEnabled = YES;
     _videoRel = 0; _audioRel = 0;
     _offsetMs = 0; _calibCount = 0; _calibSum = 0; _calibrated = NO;
     _driftMs = 0; _smoothDriftMs = 0; _haveDrift = NO; _adjustFrames = 0;
+    _frozen = NO; _frozenTicks = 0;
     _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
     pthread_mutex_unlock(&_lock);
 }
@@ -163,14 +174,25 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
 
 // Called with _lock held. Recompute drift on the COMMON relative timeline.
 - (void)recomputeLocked {
-    if (!_haveVideo || !_haveAudio) return;
+    // v42ad: video timestamp stopped arriving (WeChat VIDEO ts gap / stream
+    // stall). _videoRel is frozen while _audioRel keeps advancing, so diffMs
+    // ramps up 21ms per audio callback and reads as a huge FAKE drift. Any
+    // correction here would be a sustained one-way repeat = splice noise for
+    // viewers. Freeze: output no adjustment and do not advance the EMA.
+    if (!_haveVideo || !_haveAudio) {
+        _adjustFrames = 0;
+        _haveDrift = NO;            // re-seed EMA when video ts resumes
+        if (!_frozen) { _frozen = YES; _frozenTicks = 0; }
+        return;
+    }
 
     // raw difference on relative axes (this is now a small, bounded value)
     double diffMs = (_audioRel - _videoRel) * 1000.0;
     if (!isfinite(diffMs) || fabs(diffMs) > 5000.0) {
         // discontinuity: re-anchor both axes on next samples
         _haveVideo = NO; _haveAudio = NO;
-        _driftMs = 0; _haveDrift = NO; _adjustFrames = 0;
+        _driftMs = 0; _smoothDriftMs = 0; _haveDrift = NO; _adjustFrames = 0;
+        _frozen = YES; _frozenTicks = 0;
         return;
     }
 
@@ -201,6 +223,26 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
 
     // drift relative to the learned constant. Positive = audio ahead.
     double drift = diffMs - _offsetMs;
+
+    // v42ad TRUST BAND: |drift| beyond kMaxTrustMs is physically impossible
+    // for a real encoder-buffered A/V gap. It is the signature of a stalled
+    // video ts (fake ramp) or a corrupt RTP pair. Freeze all correction and
+    // drop the poisoned EMA state; re-anchor once drift returns to normal.
+    if (fabs(drift) > kMaxTrustMs) {
+        _adjustFrames = 0;
+        _frozen = YES; _frozenTicks++;
+        _haveDrift = NO;              // next trusted sample re-seeds the EMA
+        _smoothDriftMs = 0;
+        _driftMs = drift;             // log the (fake) value for diagnostics
+        return;
+    }
+    // Back inside the trust band: clear the diagnostic freeze flag. No anchor
+    // reset needed — video RTP ts is continuous across a stall, so once new
+    // video frames arrive _videoRel catches up and diffMs is naturally small
+    // again. _haveDrift=NO (set on freeze) makes the EMA re-seed on this sample.
+    if (_frozen) {
+        _frozen = NO; _frozenTicks = 0;
+    }
 
     // v42ab GITCH GUARD: real A/V drift moves smoothly (a few ms per video
     // frame). A jump of >200ms between consecutive reads is a corrupt RTP ts
@@ -283,10 +325,11 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     int ap = _appliedTotal, rp = _repeatTotal, dp = _dropTotal;
     BOOL cal = _calibrated, hv = _haveVideo, ha = _haveAudio;
     int adj = _adjustFrames;
+    BOOL frz = _frozen; int ftk = _frozenTicks;
     pthread_mutex_unlock(&_lock);
     return [NSString stringWithFormat:
-            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d",
-            cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0];
+            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d frz=%d/ft%d",
+            cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0, frz ? 1 : 0, ftk];
 }
 
 @end
