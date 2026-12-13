@@ -283,7 +283,13 @@ static void VTOutputCallback(void *refCon,
         _auHasIDR = NO;
         _awaitingIDR = NO;
         _badFrameStreak = 0;
-        // v42ag video frame queue: zero the ring + read lag config.
+        // v42ah CRASH FIX: allocate the pointer arrays BEFORE indexing them.
+        // _qY/_qC are uint8_t** and _qTS is uint64_t*. v42ag wrote _qY[i]
+        // here while _qY was still NULL -> EXC_BAD_ACCESS on WeChat launch
+        // (user reported immediate 闪退). calloc gives zeroed slots.
+        _qY  = (uint8_t **)calloc(V42Q_CAP, sizeof(uint8_t *));
+        _qC  = (uint8_t **)calloc(V42Q_CAP, sizeof(uint8_t *));
+        _qTS = (uint64_t *)calloc(V42Q_CAP, sizeof(uint64_t));
         for (int i = 0; i < V42Q_CAP; i++) { _qY[i] = NULL; _qC[i] = NULL; _qTS[i] = 0; }
         _qHead = 0; _qCount = 0;
         _qDelayFrames = 3;   // default: picture lags 3 frames (~100ms @30fps)
@@ -1204,6 +1210,13 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
 
 - (BOOL)copyLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dst {
     if (!dst) return NO;
+    // v42ah CRASH FIX: defensive lazy allocation. Guards EVERY _qY[0]/_qY[i]/
+    // _qTS[i] access below even if this instance was created outside -init.
+    if (!_qY || !_qC || !_qTS) {
+        _qY  = (uint8_t **)calloc(V42Q_CAP, sizeof(uint8_t *));
+        _qC  = (uint8_t **)calloc(V42Q_CAP, sizeof(uint8_t *));
+        _qTS = (uint64_t *)calloc(V42Q_CAP, sizeof(uint64_t));
+    }
     OSType df = CVPixelBufferGetPixelFormatType(dst);
     size_t dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
     BOOL d420 = (df == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
