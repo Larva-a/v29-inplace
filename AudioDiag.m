@@ -19,8 +19,11 @@
 //
 
 #import "AudioDiag.h"
+#import "AudioPipeline.h"
+#import "PanelUI.h"
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -151,21 +154,126 @@ static void ADRebindImage(struct ad_rebinding *rbs, size_t rbCount,
 
 // ---------------------------------------------------------------------------
 // AudioUnitRender hook (ABI-compatible with OSStatus AudioUnitRender(...))
+//
+// v42o: WeChat Channels captures the mic through RemoteIO bus==1 (proven by
+// the v42n diagnostics: AURender bus=1 frames=1024, counting into the
+// thousands). We call the ORIGINAL render first — it fills ioData with the
+// real microphone samples — then overwrite bus==1 with OBS PCM from the
+// AudioPipeline, converted to the exact ASBD the AudioUnit is using. bus==0
+// (speaker output) is NEVER touched, so local playback / echo path is intact.
 // ---------------------------------------------------------------------------
 typedef int (*AURenderFn)(void *au, void *flags, const void *ts,
                           unsigned int bus, unsigned int frames, void *ioData);
 static void *g_origAURender = NULL;
 
+typedef struct {
+    void   *au;
+    int     valid;
+    double  sampleRate;
+    UInt32  channels;
+    UInt32  bits;
+    int     isFloat;
+    int     nonInterleaved;
+} AURenderFmt;
+static AURenderFmt g_fmtCache;
+static int16_t g_obsBuf[4096];              // 1024 stereo s16 frames
+static AudioPipeline *g_pipe = nil;         // cached singleton (avoid dispatch_once on RT thread)
+static int g_injectCalls = 0;
+static int g_injectFrames = 0;
+
+static void AUReadFormat(void *au, unsigned int bus) {
+    if (g_fmtCache.valid && g_fmtCache.au == au) return;
+    AudioStreamBasicDescription asbd;
+    UInt32 sz = (UInt32)sizeof(asbd);
+    memset(&asbd, 0, sz);
+    OSStatus st = AudioUnitGetProperty((AudioUnit)au, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Output, bus, &asbd, &sz);
+    g_fmtCache.au = au;
+    g_fmtCache.valid = 1;
+    g_fmtCache.sampleRate = asbd.mSampleRate;
+    g_fmtCache.channels = asbd.mChannelsPerFrame ? asbd.mChannelsPerFrame : 1;
+    g_fmtCache.bits = asbd.mBitsPerChannel ? asbd.mBitsPerChannel : 16;
+    g_fmtCache.isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) ? 1 : 0;
+    g_fmtCache.nonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : 0;
+    DiagLog("[DIAG] AU fmt sr=%.0f ch=%u bits=%u float=%d nonint=%d st=%d\n",
+            g_fmtCache.sampleRate, g_fmtCache.channels, g_fmtCache.bits,
+            g_fmtCache.isFloat, g_fmtCache.nonInterleaved, (int)st);
+}
+
+static void AUInjectOBS(void *ioData, unsigned int frames) {
+    AudioBufferList *abl = (AudioBufferList *)ioData;
+    if (!abl || abl->mNumberBuffers == 0 || !g_pipe) return;
+    int want = (int)frames * 4;                       // stereo s16 bytes
+    if (want > (int)sizeof(g_obsBuf)) want = (int)sizeof(g_obsBuf);
+    int got = [g_pipe pullPCMInto:g_obsBuf maxBytes:want];
+    if (got <= 0) return;                             // stream not ready -> keep real mic (safe fallback)
+    int availFrames = got / 4;
+    if (availFrames <= 0) return;
+
+    int isFloat = g_fmtCache.isFloat;
+    int nonint  = g_fmtCache.nonInterleaved;
+    int ch      = (int)g_fmtCache.channels;
+
+    if (nonint) {
+        // buffers[0]=L, buffers[1]=R
+        for (int c = 0; c < abl->mNumberBuffers && c < 2; c++) {
+            if (!abl->mBuffers[c].mData) continue;
+            int cap = (int)(abl->mBuffers[c].mDataByteSize / (isFloat ? 4 : 2));
+            int nf = frames < (unsigned)cap ? (int)frames : cap;
+            if (nf > availFrames) nf = availFrames;
+            if (isFloat) {
+                float *dst = (float *)abl->mBuffers[c].mData;
+                for (int f = 0; f < nf; f++) dst[f] = (float)g_obsBuf[f * 2 + (c & 1)] / 32768.0f;
+            } else {
+                int16_t *dst = (int16_t *)abl->mBuffers[c].mData;
+                for (int f = 0; f < nf; f++) dst[f] = g_obsBuf[f * 2 + (c & 1)];
+            }
+        }
+    } else {
+        int nb = ch > 0 ? ch : 2;
+        if (nb > 2) nb = 2;
+        AudioBuffer *b = &abl->mBuffers[0];
+        if (b->mData) {
+            int bpf = nb * (isFloat ? 4 : 2);
+            int cap = bpf ? (int)(b->mDataByteSize / bpf) : 0;
+            int nf = frames < (unsigned)cap ? (int)frames : cap;
+            if (nf > availFrames) nf = availFrames;
+            if (isFloat) {
+                float *dst = (float *)b->mData;
+                for (int f = 0; f < nf; f++)
+                    for (int c = 0; c < nb; c++) dst[f * nb + c] = (float)g_obsBuf[f * 2 + c] / 32768.0f;
+            } else {
+                int16_t *dst = (int16_t *)b->mData;
+                for (int f = 0; f < nf; f++)
+                    for (int c = 0; c < nb; c++) dst[f * nb + c] = g_obsBuf[f * 2 + c];
+            }
+        }
+    }
+    g_injectCalls++;
+    g_injectFrames += availFrames;
+}
+
 static int HookedAudioUnitRender(void *au, void *flags, const void *ts,
                                  unsigned int bus, unsigned int frames, void *ioData) {
-    int n = ++g_auRenderCalls;
-    if (bus == 1) g_auRenderBusIn++;
-    else if (bus == 0) g_auRenderBusOut++;
-    if (n <= 6 || n % 2000 == 0)
-        DiagLog("[DIAG] AURender call=%d bus=%u frames=%u\n", n, bus, frames);
+    // Original FIRST: fills ioData with real mic samples. Must overwrite AFTER.
+    int ret = -1;
     if (g_origAURender)
-        return ((AURenderFn)g_origAURender)(au, flags, ts, bus, frames, ioData);
-    return -1;
+        ret = ((AURenderFn)g_origAURender)(au, flags, ts, bus, frames, ioData);
+
+    int n = ++g_auRenderCalls;
+    if (bus == 1) {
+        g_auRenderBusIn++;
+        if (ret == 0 && V41ShouldInjectAudio()) {
+            AUReadFormat(au, bus);
+            AUInjectOBS(ioData, frames);
+        }
+    } else if (bus == 0) {
+        g_auRenderBusOut++;
+    }
+    if (n <= 6 || n % 2000 == 0)
+        DiagLog("[DIAG] AURender call=%d bus=%u frames=%u ret=%d injCalls=%d injFrames=%d\n",
+                n, bus, frames, ret, g_injectCalls, g_injectFrames);
+    return ret;
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +392,11 @@ void V41AudioDiagInstall(void) {
     g_installed = 1;
     DiagLog("\n[DIAG] ===== audio diag install (WeChat only) =====\n");
 
+    // v42o: cache the pipeline singleton once here (main/normal thread) so the
+    // RT render callback never runs dispatch_once / +sharedPipeline.
+    g_pipe = [AudioPipeline sharedPipeline];
+    DiagLog("[DIAG] pipe=%p injectEnabled=%d\n", (void *)g_pipe, V41ShouldInjectAudio());
+
     ADAuditImages();
     ADAuditClasses();
 
@@ -321,4 +434,6 @@ void V41AudioDiagDump(const char *tag) {
             g_auRenderCalls, g_auRenderBusIn, g_auRenderBusOut);
     DiagLog("[DIAG] AVAudioEngine tap=%d | AVAudioRecorder=%d | Session setCategory=%d\n",
             g_engineTapCalls, g_recorderCalls, g_setCatCalls);
+    DiagLog("[DIAG] OBS inject calls=%d frames=%d enabled=%d\n",
+            g_injectCalls, g_injectFrames, V41ShouldInjectAudio());
 }
