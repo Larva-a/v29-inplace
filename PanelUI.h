@@ -34,6 +34,7 @@ int  V41AudioPolicyValue(void);
 void V41SetAudioPolicy(int p);
 BOOL V41AudioEnabled(void);   // nonzero policy (any OBS mode)
 BOOL V41ShouldInjectAudio(void);
+BOOL V41ShouldMuteLive(void);   // v42q: OBS source but 内录关 -> live stream silent
 
 // v41: visual params are now WIRED into the pipelines (no longer decorative).
 // rotate: 0/90/180/270; mirror: 0/1; noise: 0..100; jitter: 0..100;
