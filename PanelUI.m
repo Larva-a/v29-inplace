@@ -27,7 +27,7 @@ static volatile int g_rotate  = 0;   // 0/90/180/270 (visual state)
 static volatile int g_mirror  = 0;   // 0 off / 1 on (visual state)
 static volatile int g_noise   = 0;   // anti-detect sliders (visual state)
 static volatile int g_jitter  = 5;
-static volatile int g_abnoise = 3;
+static volatile int g_abnoise = 0;   // v42u: injection dither disabled (was 3 = audible hiss)
 
 static void V41SaveState(void);   // forward decl (used by V41SetAudioPolicy)
 
@@ -87,7 +87,7 @@ static void V41LoadState(void) {
         g_mirror  = [p[3] intValue] ? 1 : 0;
         g_noise   = [p[4] intValue];
         g_jitter  = [p[5] intValue];
-        g_abnoise = [p[6] intValue];
+        g_abnoise = 0;   // v42u: ignore stale dither value (audible hiss)
         g_source  = [p[7] intValue];
         if (g_source < 1 || g_source > 3) g_source = 1;
         g_innerRecord = [p[8] intValue] ? 1 : 0;
@@ -100,7 +100,7 @@ static void V41LoadState(void) {
         g_mirror  = [p[3] intValue] ? 1 : 0;
         g_noise   = [p[4] intValue];
         g_jitter  = [p[5] intValue];
-        g_abnoise = [p[6] intValue];
+        g_abnoise = 0;   // v42u: ignore stale dither value (audible hiss)
         g_source = (g_mode == 0) ? 3 : 1;
     } else {
         // Back-compat: v37 forced mode via Documents/force_obs.txt
