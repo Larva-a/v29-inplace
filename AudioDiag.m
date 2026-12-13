@@ -180,6 +180,11 @@ static int16_t g_obsBuf[4096];              // 1024 stereo s16 frames
 static AudioPipeline *g_pipe = nil;         // cached singleton (avoid dispatch_once on RT thread)
 static int g_injectCalls = 0;
 static int g_injectFrames = 0;
+// v42p: hold the last good OBS block. When the RTSP ring is momentarily empty
+// we loop this instead of letting the original mic samples survive — mixing
+// OBS and real mic frame-by-frame is what produced the "da-da" texture.
+static uint8_t g_holdBuf[4096];
+static int     g_holdBytes = 0;
 
 static void AUReadFormat(void *au, unsigned int bus) {
     if (g_fmtCache.valid && g_fmtCache.au == au) return;
@@ -206,7 +211,26 @@ static void AUInjectOBS(void *ioData, unsigned int frames) {
     int want = (int)frames * 4;                       // stereo s16 bytes
     if (want > (int)sizeof(g_obsBuf)) want = (int)sizeof(g_obsBuf);
     int got = [g_pipe pullPCMInto:g_obsBuf maxBytes:want];
-    if (got <= 0) return;                             // stream not ready -> keep real mic (safe fallback)
+    if (got <= 0) {
+        // v42p: NEVER fall back to the real mic. Loop the last good OBS PCM
+        // (or silence before the stream starts) so the input stays continuous.
+        if (g_holdBytes >= 4) {
+            int off = 0;
+            while (off < want) {
+                int chunk = g_holdBytes;
+                if (chunk > want - off) chunk = want - off;
+                memcpy((uint8_t *)g_obsBuf + off, g_holdBuf, (size_t)chunk);
+                off += chunk;
+            }
+        } else {
+            memset(g_obsBuf, 0, (size_t)want);
+        }
+        got = want;
+    } else {
+        if (got > want) got = want;                   // defensive: never overflow
+        memcpy(g_holdBuf, g_obsBuf, (size_t)got);
+        g_holdBytes = got;
+    }
     int availFrames = got / 4;
     if (availFrames <= 0) return;
 
