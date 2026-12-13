@@ -507,6 +507,32 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     // Apply panel effects in place (ambient dither + echo-guard ducking).
     if (n > 0) V41FXApplyPCM((int16_t *)outBuf, n, abnoise, echoGuardGain);
 
+    // v42r: kill the "spark" click at the block boundary. Every drop/repeat
+    // step (and every hold loop) leaves a DC discontinuity at the head of the
+    // block. Carry the previous block's last frame and cancel the step over
+    // the first 1ms with a decaying offset — preserves natural speech joins.
+    if (n >= 4) {
+        static int16_t s_lastFrame[2] = {0, 0};
+        static int     s_seamReady = 0;
+        int16_t *d = (int16_t *)outBuf;
+        int dL = (int)d[0]     - (int)s_lastFrame[0];
+        int dR = (int)d[1]     - (int)s_lastFrame[1];
+        int frames = n / 4;
+        if (s_seamReady && (dL > 800 || dL < -800 || dR > 800 || dR < -800)) {
+            int nf = frames < 48 ? frames : 48;
+            for (int f = 0; f < nf; f++) {
+                float w = 1.0f - (float)f / (float)nf;
+                int ol = (int)d[f*2]   - (int)(dL * w);
+                int orr= (int)d[f*2+1] - (int)(dR * w);
+                d[f*2]   = (int16_t)(ol  < -32768 ? -32768 : (ol  > 32767 ? 32767 : ol));
+                d[f*2+1] = (int16_t)(orr < -32768 ? -32768 : (orr > 32767 ? 32767 : orr));
+            }
+        }
+        s_seamReady = 1;
+        s_lastFrame[0] = d[(frames-1)*2];
+        s_lastFrame[1] = d[(frames-1)*2+1];
+    }
+
     if (adj != 0 && n > 0)
         AOLog("AVSYNC apply adj=%d playTS=%llu out=%d drift=%.1fms\n",
               adj, (unsigned long long)playTS, n, [[AVSync shared] driftMilliseconds]);
