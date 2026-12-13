@@ -432,26 +432,39 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     AudioCtx *c = gCtx;
     if (!c || !c->ring || !outBuf || maxBytes <= 0) return 0;
 
-    const int AAC_FRAME_BYTES = 4096;  // 1024 stereo s16 frames @48kHz
+    // v42p: AVSync's adjustment is an EXACT stereo-frame count. One frame is
+    // 4 bytes (s16 x 2ch @48k). The old code treated every unit as one whole
+    // AAC access unit (4096B = 1024 frames), i.e. 512x overcorrection: every
+    // sync tick punched a 21.3ms hole into the stream -> "da-da" clicks in
+    // BOTH Douyin (CMSampleBuffer path) and WeChat (AudioUnit bus=1 path).
+    // Now we drop/repeat exactly adj frames (<=1ms) and never exceed maxBytes.
 
     // --- PLAY cursor BEFORE this pull = media time of the audio we're about
     // to emit. Anchor on baseTS (first decoded AU). 4 bytes = 1 sample = 1 tick.
     uint64_t playTS = 0;
     if (c->baseTSSet) playTS = c->baseTS + (uint64_t)(c->consumedBytes / 4);
     int adj = [[AVSync shared] noteAudioConsumedAndTakeAdjustment:playTS];
-    if (adj > 1) adj = 1;
-    if (adj < -1) adj = -1;
+    int adjBytes = adj * 4;
 
     pthread_mutex_lock(&c->ringLock);
-    // DROP: consume one frame from ring without emitting; advance media time.
-    if (adj > 0 && c->ringFill >= (size_t)AAC_FRAME_BYTES) {
-        c->ringR = (c->ringR + AAC_FRAME_BYTES) % c->ringBytes;
-        c->ringFill -= AAC_FRAME_BYTES;
-        c->consumedBytes += AAC_FRAME_BYTES;   // play cursor jumps forward
+    // DROP: skip exactly adjBytes, advance play cursor (media time jumps).
+    if (adjBytes > 0) {
+        if ((size_t)adjBytes <= c->ringFill) {
+            c->ringR = (c->ringR + (size_t)adjBytes) % c->ringBytes;
+            c->ringFill -= (size_t)adjBytes;
+            c->consumedBytes += (uint64_t)adjBytes;
+        } else {
+            adjBytes = 0;
+        }
     }
-    int n = (int)(c->ringFill < (size_t)maxBytes ? c->ringFill : (size_t)maxBytes);
-    // REPEAT: reserve tail room, media time for the repeat must NOT advance.
-    if (adj < 0 && n > AAC_FRAME_BYTES) n -= AAC_FRAME_BYTES;
+    // REPEAT: reserve tail capacity so n + repeat never exceeds maxBytes.
+    int room = maxBytes;
+    if (adjBytes < 0) {
+        room += adjBytes;                 // adjBytes is negative
+        if (room < 4) room = 4;
+    }
+    int n = (int)(c->ringFill < (size_t)room ? c->ringFill : (size_t)room);
+    n -= (n % 4);                         // whole stereo frames only
     if (n > 0) {
         size_t r = c->ringR;
         size_t first = c->ringBytes - r;
@@ -465,11 +478,16 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         c->ringFill -= (size_t)n;
         c->consumedBytes += (uint64_t)n;        // normal play advances cursor
     }
-    // REPEAT: append a copy of the last emitted frame; consumedBytes unchanged.
-    if (adj < 0 && n >= AAC_FRAME_BYTES) {
-        memcpy((uint8_t *)outBuf + n,
-               (uint8_t *)outBuf + n - AAC_FRAME_BYTES, AAC_FRAME_BYTES);
-        n += AAC_FRAME_BYTES;
+    // REPEAT: copy the tail we just emitted; play cursor must NOT advance.
+    if (adjBytes < 0 && n > 0) {
+        int rep = -adjBytes;
+        int tailRoom = maxBytes - n;
+        if (rep > tailRoom) rep = tailRoom;
+        rep -= (rep % 4);
+        if (rep > 0) {
+            memcpy((uint8_t *)outBuf + n, (uint8_t *)outBuf + n - rep, (size_t)rep);
+            n += rep;
+        }
     }
     pthread_mutex_unlock(&c->ringLock);
 
