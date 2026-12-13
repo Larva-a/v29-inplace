@@ -432,19 +432,32 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     AudioCtx *c = gCtx;
     if (!c || !c->ring || !outBuf || maxBytes <= 0) return 0;
 
-    // v42p: AVSync's adjustment is an EXACT stereo-frame count. One frame is
-    // 4 bytes (s16 x 2ch @48k). The old code treated every unit as one whole
-    // AAC access unit (4096B = 1024 frames), i.e. 512x overcorrection: every
-    // sync tick punched a 21.3ms hole into the stream -> "da-da" clicks in
-    // BOTH Douyin (CMSampleBuffer path) and WeChat (AudioUnit bus=1 path).
-    // Now we drop/repeat exactly adj frames (<=1ms) and never exceed maxBytes.
+    // v42q SYNC UNIT FIX + SMOOTHED CORRECTION
+    // AVSync's "frame" is an AAC access unit = 1024 samples = 4096 bytes
+    // (s16 stereo) = 21.33ms. v41 applied it in one 4096B jump -> 21ms
+    // waveform break = audible "da-da". v42p wrongly treated the unit as a
+    // 4-byte sample frame -> 1024x too little correction -> drift never
+    // converged ("still a bit out of sync").
+    // FIX: keep the correct AAC-frame magnitude, but spread each correction
+    // across many small 512B (2.67ms) steps via an accumulator. Total
+    // correction is unchanged (sync converges) while each join is <3ms.
 
     // --- PLAY cursor BEFORE this pull = media time of the audio we're about
     // to emit. Anchor on baseTS (first decoded AU). 4 bytes = 1 sample = 1 tick.
     uint64_t playTS = 0;
     if (c->baseTSSet) playTS = c->baseTS + (uint64_t)(c->consumedBytes / 4);
     int adj = [[AVSync shared] noteAudioConsumedAndTakeAdjustment:playTS];
-    int adjBytes = adj * 4;
+
+    // pending signed correction in bytes (+ drop, - repeat), shared across pulls
+    static int s_corrRemain = 0;
+    s_corrRemain += adj * 4096;
+    if (s_corrRemain >  8192) s_corrRemain =  8192;   // cap runaway (max 2 AAC frames)
+    if (s_corrRemain < -8192) s_corrRemain = -8192;
+    int stepBytes = 0;
+    if (s_corrRemain > 0)      { stepBytes =  s_corrRemain > 512 ?  512 :  s_corrRemain; }
+    else if (s_corrRemain < 0) { stepBytes =  s_corrRemain < -512 ? -512 :  s_corrRemain; }
+    s_corrRemain -= stepBytes;
+    int adjBytes = stepBytes;                          // always a multiple of 4
 
     pthread_mutex_lock(&c->ringLock);
     // DROP: skip exactly adjBytes, advance play cursor (media time jumps).
