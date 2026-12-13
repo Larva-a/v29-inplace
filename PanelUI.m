@@ -48,6 +48,15 @@ void V41SetInnerRecord(BOOL on) {
 int  V41AudioPolicyValue(void)      { return g_audioPolicy; }
 BOOL V41AudioEnabled(void)          { return g_audioPolicy != 0; }
 BOOL V41ShouldInjectAudio(void)     { return g_audioPolicy != 0; }
+BOOL V41ShouldMuteLive(void) {
+    // v42q: original panel semantics — OBS is the selected source BUT
+    // 内录关 (inner-record OFF) => the live stream must be SILENT (viewer
+    // hears nothing); OBS is instead routed to the local speaker monitor.
+    // 内录开 => OBS is injected into the live stream, no local playback.
+    // Both injection paths write explicit silence here — they must NOT fall
+    // through to the real mic (that would leak the room audio to viewers).
+    return (g_audioPolicy != 0) && !g_innerRecord;
+}
 void V41SetAudioPolicy(int p) {
     if (p < 0) p = 0; if (p > 2) p = 2;
     g_audioPolicy = p;
