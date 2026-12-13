@@ -514,25 +514,55 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     // of the saved panel state so a stale abnoise=3 cannot reintroduce it.
     if (n > 0) V41FXApplyPCM((int16_t *)outBuf, n, 0, echoGuardGain);
 
-    // v42r: kill the "spark" click at the block boundary. Every drop/repeat
-    // step (and every hold loop) leaves a DC discontinuity at the head of the
-    // block. Carry the previous block's last frame and cancel the step over
-    // the first 1ms with a decaying offset — preserves natural speech joins.
+    // v42w: FULL-BUFFER DE-CLICK. Data proof from v42v inject dump (the exact
+    // PCM viewers receive): 86 isolated click steps in 12s, jump up to 41801
+    // (near full-scale sign flip), spaced exactly 1024/2048 samples = AAC frame
+    // boundaries. orig/monitor/rec dumps have ZERO isolated clicks. They are
+    // the drop/repeat splice points: v42r's smoother only looked at d[0] (block
+    // head), but splices land INSIDE the block (outBuf+n for repeat, or after
+    // a mid-block drop) — all 86 leaked through as audible "ci-la/da-da".
+    //
+    // Fix: scan EVERY frame in the block. A genuine splice is an ISOLATED step
+    // (big jump, but both neighbours smooth); music transients are clusters and
+    // are left untouched. Repair each isolated step with a 1ms decaying ramp,
+    // and carry the previous block's tail across the block boundary.
     if (n >= 4) {
         static int16_t s_lastFrame[2] = {0, 0};
         static int     s_seamReady = 0;
         int16_t *d = (int16_t *)outBuf;
-        int dL = (int)d[0]     - (int)s_lastFrame[0];
-        int dR = (int)d[1]     - (int)s_lastFrame[1];
         int frames = n / 4;
-        if (s_seamReady && (dL > 800 || dL < -800 || dR > 800 || dR < -800)) {
-            int nf = frames < 48 ? frames : 48;
-            for (int f = 0; f < nf; f++) {
-                float w = 1.0f - (float)f / (float)nf;
-                int ol = (int)d[f*2]   - (int)(dL * w);
-                int orr= (int)d[f*2+1] - (int)(dR * w);
-                d[f*2]   = (int16_t)(ol  < -32768 ? -32768 : (ol  > 32767 ? 32767 : ol));
-                d[f*2+1] = (int16_t)(orr < -32768 ? -32768 : (orr > 32767 ? 32767 : orr));
+        const int TH   = 2500;   // min step to consider a click
+        const int NEAR = 1000;   // neighbours must be smoother than this
+        const int RAMP = 48;     // 1ms repair window
+        for (int i = 0; i < frames; i++) {
+            int16_t pL, pR;
+            if (i == 0) { pL = s_lastFrame[0]; pR = s_lastFrame[1]; }
+            else        { pL = d[(i-1)*2];     pR = d[(i-1)*2+1]; }
+            int jumpL = (int)d[i*2]   - (int)pL;
+            int jumpR = (int)d[i*2+1] - (int)pR;
+            if (!s_seamReady) continue;          // first-ever block: no reference
+            int isolated = 1;
+            if (i > 0) {
+                int ppL = (i >= 2) ? (int)d[(i-2)*2]   : (int)s_lastFrame[0];
+                int ppR = (i >= 2) ? (int)d[(i-2)*2+1] : (int)s_lastFrame[1];
+                int pjL = (int)d[(i-1)*2]   - ppL;
+                int pjR = (int)d[(i-1)*2+1] - ppR;
+                int njL = (i+1 < frames) ? (int)d[(i+1)*2]   - (int)d[i*2]   : 0;
+                int njR = (i+1 < frames) ? (int)d[(i+1)*2+1] - (int)d[i*2+1] : 0;
+                if (abs(pjL) >= NEAR || abs(pjR) >= NEAR ||
+                    abs(njL) >= NEAR || abs(njR) >= NEAR) isolated = 0;
+            }
+            if (isolated && (abs(jumpL) > TH || abs(jumpR) > TH)) {
+                int nf = RAMP;
+                if (i + nf > frames) nf = frames - i;
+                for (int f = 0; f < nf; f++) {
+                    float w = 1.0f - (float)f / (float)nf;
+                    int ol  = (int)d[(i+f)*2]   - (int)(jumpL * w);
+                    int orr = (int)d[(i+f)*2+1] - (int)(jumpR * w);
+                    d[(i+f)*2]   = (int16_t)(ol  < -32768 ? -32768 : (ol  > 32767 ? 32767 : ol));
+                    d[(i+f)*2+1] = (int16_t)(orr < -32768 ? -32768 : (orr > 32767 ? 32767 : orr));
+                }
+                i += nf - 1;   // skip the repaired window
             }
         }
         s_seamReady = 1;
