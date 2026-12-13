@@ -31,6 +31,10 @@
 
 #define V28_LOG_PATH_MAX 1024
 
+// v42ag video frame queue capacity. Holds up to 16 decoded+scaled frames
+// (~0.5s @30fps), enough to lag the picture behind the delayed audio.
+#define V42Q_CAP 16
+
 static void V28Log(const char *fmt, ...) {
     const char *home = getenv("HOME");
     char path[V28_LOG_PATH_MAX];
@@ -201,6 +205,18 @@ static SDPInfo *parseSDP(NSString *sdp) {
     uint8_t *_scaledY;  size_t _scaledRowY;
     uint8_t *_scaledC;  size_t _scaledRowC;
     size_t _scaledW, _scaledH;
+    // v42ag VIDEO FRAME QUEUE: to compensate the unmeasurable in-app audio
+    // processing delay (mic bus -> AEC/AGC -> encode, ~tens of ms), we present
+    // a frame that is D decoded frames OLD instead of the newest one. The
+    // sequence stays continuous (no repeat/hold jitter): each camera callback
+    // advances one queue slot, so the whole picture is simply shifted later in
+    // time. This is the only way to align without cutting the audio waveform.
+    // Ring of pre-scaled Y/C planes, one per decoded frame slot.
+    uint8_t **_qY; uint8_t **_qC;      // [V42Q_CAP] scaled planes
+    uint64_t *_qTS;                    // [V42Q_CAP] RTP TS of each slot
+    int  _qHead;                       // next slot to write on new decoded frame
+    int  _qCount;                      // slots filled so far (<= CAP)
+    int  _qDelayFrames;                // how many frames to lag (from config)
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -267,6 +283,22 @@ static void VTOutputCallback(void *refCon,
         _auHasIDR = NO;
         _awaitingIDR = NO;
         _badFrameStreak = 0;
+        // v42ag video frame queue: zero the ring + read lag config.
+        for (int i = 0; i < V42Q_CAP; i++) { _qY[i] = NULL; _qC[i] = NULL; _qTS[i] = 0; }
+        _qHead = 0; _qCount = 0;
+        _qDelayFrames = 3;   // default: picture lags 3 frames (~100ms @30fps)
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char cfg[V28_LOG_PATH_MAX];
+            snprintf(cfg, sizeof(cfg), "%s/Documents/v42_video_delay_frames.txt", home);
+            FILE *fp = fopen(cfg, "r");
+            if (fp) {
+                int v = -1;
+                if (fscanf(fp, "%d", &v) == 1 && v >= 0 && v < V42Q_CAP) _qDelayFrames = v;
+                fclose(fp);
+                V28Log("INPLACE video delay frames=%d (from config)\n", _qDelayFrames);
+            }
+        }
     }
     return self;
 }
@@ -1151,6 +1183,11 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     }
     [_frameData setLength:0];
     [_nalBuf setLength:0];
+    // v42ag: drop stale queued frames on reconnect so the lag starts fresh.
+    [_imageLock lock];
+    _qHead = 0; _qCount = 0;
+    _presentedFrameTS = 0;
+    [_imageLock unlock];
     V28Log("VT session reset (decoder rebuilt on next connect)\n");
 }
 
@@ -1180,57 +1217,56 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     if (src) CFRetain(src);
     [_imageLock unlock];
 
-    // v42af VIDEO-SIDE A/V ALIGNMENT:
-    // If AVSync says the picture is ahead of the sound, REPEAT this frame —
-    // i.e. skip the rescale below so the cache keeps the previous frame, and
-    // Step 2 copies that SAME old frame into this camera buffer. The picture
-    // holds still while the (unmodified) audio catches up. Critically, we then
-    // report the OLD frame's TS to AVSync (via latestFrameRTPTS) so its video
-    // clock freezes during the hold — that is what closes the feedback loop.
-    // We NEVER skip Step 2: every camera buffer must be written or the real
-    // camera leaks through.
-    BOOL holdFrame = NO;
-    if ([AVSync videoAlignEnabled] && gen > 0) {
-        holdFrame = [[AVSync shared] shouldRepeatVideoFrame];
-    }
+    // v42ag VIDEO FRAME QUEUE — real fix for "picture fast / sound slow".
+    // The audio injected at the mic bus still travels through WeChat's
+    // unmeasurable capture/AEC/encode chain (~tens of ms) before viewers hear
+    // it, while the video is written in-place with no such delay. We cannot
+    // touch the audio waveform (that caused the ci-la noise), so instead we
+    // present a frame D decoded frames OLD. The queue keeps every frame in
+    // order — each camera callback advances one slot — so the picture just
+    // shifts later in time: continuous, no hold/repeat jitter, no real-camera
+    // leak (Step 2 still writes every callback).
 
-    // Step 1: a NEW decoded frame arrived -> rescale it into our private cache
-    // at the camera's resolution. This is the only expensive vImage operation,
-    // done ~once per OBS frame instead of once per camera callback.
-    // v42af: skipped while holding a frame (cache keeps the previous frame).
-    if (!holdFrame && src && gen != _lastScaledGeneration) {
+    // Step 1: a NEW decoded frame arrived -> scale it into the next queue slot.
+    if (src && gen != _lastScaledGeneration) {
         OSType sf = CVPixelBufferGetPixelFormatType(src);
         size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
         BOOL s420 = (sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                      sf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
         if (s420 && CVPixelBufferGetPlaneCount(src) >= 2 && sw > 0 && sh > 0) {
-            // (Re)allocate cache if camera size changed.
-            if (_scaledW != dw || _scaledH != dh || !_scaledY || !_scaledC) {
-                free(_scaledY); free(_scaledC);
+            // (Re)allocate the whole ring if camera size changed.
+            if (_scaledW != dw || _scaledH != dh || _qY[0] == NULL) {
+                for (int i = 0; i < V42Q_CAP; i++) {
+                    free(_qY[i]); free(_qC[i]);
+                    _qY[i] = _qC[i] = NULL;
+                }
                 _scaledRowY = dw;
                 _scaledRowC = (dw/2) * 2; // CbCr interleaved: 2 bytes per 2x2 block column
-                _scaledY = (uint8_t *)malloc(_scaledRowY * dh);
-                _scaledC = (uint8_t *)malloc(_scaledRowC * (dh/2));
+                for (int i = 0; i < V42Q_CAP; i++) {
+                    _qY[i] = (uint8_t *)malloc(_scaledRowY * dh);
+                    _qC[i] = (uint8_t *)malloc(_scaledRowC * (dh/2));
+                    _qTS[i] = 0;
+                }
                 _scaledW = dw; _scaledH = dh;
+                _qHead = 0; _qCount = 0;
+                V28Log("INPLACE queue alloc %zux%zu cap=%d\n", dw, dh, V42Q_CAP);
             }
+            int slot = _qHead;
             CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
             vImage_Buffer sy = { CVPixelBufferGetBaseAddressOfPlane(src, 0),
                 sh, sw, CVPixelBufferGetBytesPerRowOfPlane(src, 0) };
-            vImage_Buffer dy = { _scaledY, dh, dw, _scaledRowY };
+            vImage_Buffer dy = { _qY[slot], dh, dw, _scaledRowY };
             vImage_Error e1 = vImageScale_Planar8(&sy, &dy, NULL, kvImageNoFlags);
             vImage_Buffer sc = { CVPixelBufferGetBaseAddressOfPlane(src, 1),
                 sh/2, sw/2, CVPixelBufferGetBytesPerRowOfPlane(src, 1) };
-            vImage_Buffer dc = { _scaledC, dh/2, dw/2, _scaledRowC };
+            vImage_Buffer dc = { _qC[slot], dh/2, dw/2, _scaledRowC };
             vImage_Error e2 = vImageScale_CbCr8(&sc, &dc, NULL, kvImageNoFlags);
             CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
             if (e1 == kvImageNoError && e2 == kvImageNoError) {
-                _lastScaledGeneration = gen; // cache now holds this frame
-                // v42af: this is the frame we are now presenting. Record its
-                // TS so AVSync sees the real presented position. On a hold the
-                // rescale is skipped and these keep the previous values, which
-                // freezes the video clock exactly as intended.
-                _presentedFrameTS = srcTS;
-                _presentedGeneration = gen;
+                _qTS[slot] = srcTS;
+                _qHead = (slot + 1) % V42Q_CAP;
+                if (_qCount < V42Q_CAP) _qCount++;
+                _lastScaledGeneration = gen;
             } else {
                 V28Log("INPLACE scale err luma=%d chroma=%d\n", (int)e1, (int)e2);
             }
@@ -1238,29 +1274,39 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     }
     if (src) CFRelease(src);
 
-    // Step 2: copy the cached (scaled) OBS frame into THIS camera buffer.
-    // CRITICAL: every camera callback is a brand-new pixel buffer, so we must
-    // write EVERY frame — skipping would leak the real camera through and
-    // cause rapid OBS/real-camera flicker. memcpy is cheap (~3MB/frame).
-    if (!_scaledY || !_scaledC || _scaledW != dw || _scaledH != dh) return NO;
+    // Step 2: pick the presented slot = newest written minus lag frames.
+    // Delay from config file Documents/v42_video_delay_frames.txt (default 3).
+    if (_qCount <= 0 || _qY[0] == NULL || _scaledW != dw || _scaledH != dh) return NO;
+    int lag = _qDelayFrames;
+    if (lag < 0) lag = 0;
+    if (lag > V42Q_CAP - 1) lag = V42Q_CAP - 1;
+    if (lag > _qCount - 1) lag = _qCount - 1;   // during warm-up, clamp
+    int present = (_qHead - 1 - lag + V42Q_CAP) % V42Q_CAP;
+    uint8_t *py = _qY[present], *pc = _qC[present];
+    _presentedFrameTS = _qTS[present];
+    _presentedGeneration = present;
+
+    // CRITICAL: every camera callback is a fresh pixel buffer, so write EVERY
+    // frame — skipping leaks the real camera through and causes flicker.
     CVPixelBufferLockBaseAddress(dst, 0);
     uint8_t *dyBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 0);
     size_t dyRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
     for (size_t r = 0; r < dh; r++) {
-        memcpy(dyBase + r*dyRow, _scaledY + r*_scaledRowY, dw);
+        memcpy(dyBase + r*dyRow, py + r*_scaledRowY, dw);
     }
     uint8_t *dcBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 1);
     size_t dcRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
     size_t cBytes = (dw/2) * 2;
     for (size_t r = 0; r < dh/2; r++) {
-        memcpy(dcBase + r*dcRow, _scaledC + r*_scaledRowC, cBytes);
+        memcpy(dcBase + r*dcRow, pc + r*_scaledRowC, cBytes);
     }
     CVPixelBufferUnlockBaseAddress(dst, 0);
 
     static int logN = 0;
     if (++logN <= 3 || logN % 300 == 0) {
-        V28Log("INPLACE write dst=%zux%zu gen=%llu scaledGen=%llu\n",
-               dw, dh, gen, _lastScaledGeneration);
+        V28Log("INPLACE write dst=%zux%zu gen=%llu qcount=%d lag=%d present=%d pTS=%llu\n",
+               dw, dh, gen, _qCount, lag, present,
+               (unsigned long long)_presentedFrameTS);
     }
     return YES;
 }
