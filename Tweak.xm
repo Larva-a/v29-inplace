@@ -324,16 +324,22 @@ static void InstallHooks(void) {
 
     // v42ac: A/V correction is now UNCONDITIONALLY ON.
     // v42ab had a file opt-out (v24_pure_audio.txt="1") which the user's
-    // device still had set from earlier v42x testing -> correction stayed OFF
-    // (log: "AUDIO MODE pure24=1 correction=0", drift frozen at 77ms). That is
-    // the direct cause of the persistent "picture fast / sound slow". v42ac
-    // ignores that stale file entirely: correction is always enabled, and
-    // AVSync now EMA-smooths drift so it converges instead of oscillating.
+    // v42ae: DEFAULT OFF (back to the clean v24 waveform). Data proof from
+    // wechat_v42 (10).txt: applied=6568 with r3308/d3260 — thousands of
+    // drop/repeat splices, NET ~48 frames (=0). The engine oscillates in the
+    // +/-30ms jitter band; it never converges but creates the "ci-la" splice
+    // noise viewers hear ("one moment on, one moment off"). v24, the known
+    // clean build, never cut the PCM. Opt IN to correction only by writing
+    // "2" to v24_pure_audio.txt (for A/B experiments), never by default.
     {
-        [AVSync setCorrectionEnabled:YES];
+        BOOL wantCorr = NO;
         NSString *pf = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v24_pure_audio.txt"];
-        V41Log("AUDIO MODE v42ac correction=1 (forced, stale pure file ignored) file=%s\n",
-               [pf UTF8String]);
+        NSString *ps = [NSString stringWithContentsOfFile:pf encoding:NSUTF8StringEncoding error:nil];
+        ps = [ps stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([ps hasPrefix:@"2"]) wantCorr = YES;   // explicit opt-in only
+        [AVSync setCorrectionEnabled:wantCorr];
+        V41Log("AUDIO MODE v42ae correction=%d (default clean, opt-in via file=2) file=%s\n",
+               wantCorr ? 1 : 0, [pf UTF8String]);
     }
     @try {
         // STEP 1: video hook — platform-aware, always a PRECISE class lookup.
