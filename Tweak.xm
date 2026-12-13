@@ -322,17 +322,18 @@ static void InstallHooks(void) {
     V41Platform plat = V41DetectPlatform();
     V41Log("=== v41 install begin platform=%s ===\n", V41PlatformName(plat));
 
-    // v42x: "v24 pure audio" mode. Default ON = NO drop/repeat (continuous
-    // waveform, clean sound like the known-good v24). Opt out by writing a
-    // file containing "0" to Documents/v24_pure_audio.txt to re-enable the
-    // A/V correction (may reintroduce splice clicks but improves sync).
+    // v42ab: default = A/V correction ON (picture/sound stay in sync).
+    // v42aa fixed the duplicate-AAC-decode bug that was the real source of
+    // the "ci-la" noise, so drop/repeat correction is safe to use again.
+    // Opt out to the v24-style pure (NO drop/repeat) mode by writing "1" to
+    // Documents/v24_pure_audio.txt (continuous waveform but A/V can drift).
     {
-        BOOL pure = YES;
+        BOOL pure = NO;
         NSString *pf = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v24_pure_audio.txt"];
         NSString *ps = [NSString stringWithContentsOfFile:pf encoding:NSUTF8StringEncoding error:nil];
         ps = [ps stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([ps hasPrefix:@"0"]) pure = NO;
-        [AVSync setCorrectionEnabled:!pure];   // correction OFF when pure mode ON
+        if ([ps hasPrefix:@"1"]) pure = YES;
+        [AVSync setCorrectionEnabled:!pure];   // correction OFF only in pure mode
         V41Log("AUDIO MODE pure24=%d (correction=%d) file=%s\n",
                pure ? 1 : 0, [AVSync correctionEnabled] ? 1 : 0,
                [pf UTF8String]);
