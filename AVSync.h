@@ -23,6 +23,13 @@
 
 + (instancetype)shared;
 
+// v42x "v24 pure audio" mode: when OFF, noteAudioConsumedAndTakeAdjustment
+// still tracks drift for diagnostics but returns 0 (NO drop/repeat), so the
+// PCM stream stays continuous like v24 (which never cut the waveform and
+// relied on preserved sample-buffer PTS for A/V alignment). Default ON.
++ (void)setCorrectionEnabled:(BOOL)on;
++ (BOOL)correctionEnabled;
+
 // video: 90kHz RTP TS of the frame actually written in-place this callback.
 - (void)noteVideoPresented:(uint64_t)videoRTPTS;
 
