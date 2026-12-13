@@ -20,7 +20,8 @@
 // Calibration: number of paired samples to average the fixed inter-axis offset.
 static const int kCalibSamples = 20;
 // Deadband: ignore drift below this (ms) — jitter, not real drift.
-static const double kDeadbandMs = 12.0;
+// v42r: 12ms was too loose — left a permanent visible A/V lag. Tighten.
+static const double kDeadbandMs = 5.0;
 // One AAC frame = 1024 samples @48k = 21.33ms.
 static const double kFrameMs = 21.3333;
 
@@ -160,6 +161,13 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
         _calibCount++;
         if (_calibCount >= kCalibSamples) {
             _offsetMs = _calibSum / (double)_calibCount;
+            // v42r: cap the learned offset so startup lag (audio ring not yet
+            // full while video advances) cannot be absorbed as "clock skew".
+            // A large real A/V gap must stay visible as drift and be corrected;
+            // otherwise the system "thinks" it is aligned and never catches up
+            // -> permanent "picture fast, sound slow".
+            if (_offsetMs > 40.0)  _offsetMs = 40.0;
+            if (_offsetMs < -40.0) _offsetMs = -40.0;
             _calibrated = YES;
         }
         _driftMs = 0;
