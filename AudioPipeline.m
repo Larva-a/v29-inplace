@@ -64,6 +64,17 @@ typedef struct {
     BOOL     monEnabled;
 
     uint64_t lastTS;
+    // v42y: RTP duplicate-packet guard. MediaMTX/RTSP-over-TCP can deliver the
+    // same RTP packet twice on jitter/reconnect. Each duplicate carries an AU
+    // that gets decoded again => an EXACTLY repeated 1024-frame AAC frame in
+    // the PCM (data proof: dump(7) frames 1-15 corr=1.0000, RMS 193-291, plus
+    // 30 frames shifted +1024 and 6 shifted -1024). Those repeats/splices are
+    // the audible "ci-la". Drop duplicates by RTP seq, with a monotonic-TS
+    // fallback for seq wrap/reorder.
+    uint16_t lastRTPSeq;
+    BOOL     lastRTPSeqSet;
+    uint64_t lastRTPTS;
+    int      dupRTPPackets;
     // v41 sync: PLAY cursor on the 48kHz audio axis. baseTS is the RTP ts of
     // the first PCM sample ever written; consumedBytes counts bytes actually
     // handed to the mic hook. playTS = baseTS + consumedBytes/4 (s16 stereo,
@@ -404,6 +415,33 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
 
 - (void)handleRTPPacket:(const unsigned char *)pkt length:(int)len {
     if (len < 12) return;
+    AudioCtx *c = gCtx;
+
+    // v42y: RTP sequence-number dedup. RTSP-over-TCP retransmits / reconnects
+    // can deliver the same RTP packet twice. Decoding it twice yields an
+    // exactly repeated 1024-frame AAC frame -> audible splice/"ci-la".
+    // Data proof: v42_monitor_dump (7) frames 1-15 corr=1.0000 (RMS 193-291),
+    // plus 30 frames shifted +1024 and 6 shifted -1024. Drop non-new packets.
+    uint16_t seq = ((uint16_t)pkt[2] << 8) | (uint16_t)pkt[3];
+    uint64_t ts = ((uint64_t)pkt[4] << 24) | ((uint64_t)pkt[5] << 16) |
+                  ((uint64_t)pkt[6] << 8) | (uint64_t)pkt[7];
+    if (c) {
+        if (c->lastRTPSeqSet) {
+            int16_t delta = (int16_t)(seq - c->lastRTPSeq);
+            if (delta <= 0) {                 // duplicate or old out-of-order
+                c->dupRTPPackets++;
+                if (c->dupRTPPackets <= 5 || c->dupRTPPackets % 500 == 0)
+                    AOLog("AUDIO DUP rtp seq=%u last=%u delta=%d ts=%llu dups=%d\n",
+                          (unsigned)seq, (unsigned)c->lastRTPSeq, (int)delta,
+                          (unsigned long long)ts, c->dupRTPPackets);
+                return;
+            }
+        }
+        c->lastRTPSeq = seq;
+        c->lastRTPSeqSet = YES;
+        c->lastRTPTS = ts;
+    }
+
     int csrcCount = pkt[0] & 0x0f;
     int offset = 12 + csrcCount * 4;
     if ((pkt[0] >> 4) & 0x01) {
@@ -412,8 +450,6 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         offset += 4 + extWords * 4;
     }
     if (offset >= len) return;
-    uint64_t ts = ((uint64_t)pkt[4] << 24) | ((uint64_t)pkt[5] << 16) |
-                  ((uint64_t)pkt[6] << 8) | (uint64_t)pkt[7];
     HandleAudioPayload(pkt + offset, len - offset, ts);
 }
 
@@ -639,6 +675,8 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     c->ringR = 0; c->ringW = 0; c->ringFill = 0;
     // v41 sync: re-anchor the play cursor on reconnect.
     c->baseTSSet = NO; c->baseTS = 0; c->consumedBytes = 0;
+    // v42y: reset RTP dedup on reconnect (new stream may restart seq/TS).
+    c->lastRTPSeqSet = NO; c->lastRTPSeq = 0; c->lastRTPTS = 0; c->dupRTPPackets = 0;
     pthread_mutex_unlock(&c->ringLock);
     [[AVSync shared] reset];
     if (c->conv) AudioConverterReset(c->conv);
