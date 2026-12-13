@@ -204,21 +204,32 @@ static void V41CaptureOutput(id self, SEL _cmd, id output,
             BOOL live = [bus isLiveStreamDelegate:self];
             BOOL shouldReplace = (policy == V41AudioPolicyOBS ||
                                   policy == V41AudioPolicyOBSNoEcho);
-            if (shouldReplace) {
+            // v42q: 内录关 (OBS source but inner-record OFF) => live stream
+            // SILENT. Match the original sample count so timing stays intact;
+            // never fall through to the real mic (that leaks room audio).
+            if (shouldReplace && V41ShouldMuteLive()) {
+                CMItemCount nSamples = CMSampleBufferGetNumSamples(sb);
+                int bytes = (int)nSamples * 4;                 // s16 stereo
+                if (bytes > (int)sizeof(pcm)) bytes = (int)sizeof(pcm);
+                if (bytes < 4) bytes = 4096;                   // sane fallback
+                memset(pcm, 0, (size_t)bytes);
+                CMSampleBufferRef silentSB = MakeAudioSampleBuffer(sb, pcm, bytes, 2, 48000);
+                if (silentSB) { pass = silentSB; g_audioReplaced++; }
+            } else if (shouldReplace) {
                 float guard = (policy == V41AudioPolicyOBSNoEcho) ? [bus echoGuardGain] : 1.0f;
                 got = [[AudioPipeline sharedPipeline] pullPCMInto:pcm maxBytes:(int)sizeof(pcm)
                                                           abnoise:V41Abnoise()
                                                    echoGuardGain:guard];
             }
-            if (got > 0 && shouldReplace) {
+            if (got > 0 && shouldReplace && !V41ShouldMuteLive()) {
                 if (got > (int)sizeof(pcm)) got = (int)sizeof(pcm);
                 memcpy(holdPCM, pcm, (size_t)got);
                 holdBytes = got;
-            } else if (got <= 0 && shouldReplace && holdBytes >= 4) {
+            } else if (got <= 0 && shouldReplace && !V41ShouldMuteLive() && holdBytes >= 4) {
                 memcpy(pcm, holdPCM, (size_t)holdBytes);   // loop last good OBS block
                 got = holdBytes;
             }
-            if (got > 0 && shouldReplace) {
+            if (got > 0 && shouldReplace && !V41ShouldMuteLive()) {
                 int bytes = got - (got % 4);  // whole stereo s16 frames
                 CMSampleBufferRef audioSB = MakeAudioSampleBuffer(sb, pcm, bytes, 2, 48000);
                 if (audioSB) { pass = audioSB; g_audioReplaced++; }
