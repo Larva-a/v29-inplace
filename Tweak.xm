@@ -322,20 +322,17 @@ static void InstallHooks(void) {
     V41Platform plat = V41DetectPlatform();
     V41Log("=== v41 install begin platform=%s ===\n", V41PlatformName(plat));
 
-    // v42ab: default = A/V correction ON (picture/sound stay in sync).
-    // v42aa fixed the duplicate-AAC-decode bug that was the real source of
-    // the "ci-la" noise, so drop/repeat correction is safe to use again.
-    // Opt out to the v24-style pure (NO drop/repeat) mode by writing "1" to
-    // Documents/v24_pure_audio.txt (continuous waveform but A/V can drift).
+    // v42ac: A/V correction is now UNCONDITIONALLY ON.
+    // v42ab had a file opt-out (v24_pure_audio.txt="1") which the user's
+    // device still had set from earlier v42x testing -> correction stayed OFF
+    // (log: "AUDIO MODE pure24=1 correction=0", drift frozen at 77ms). That is
+    // the direct cause of the persistent "picture fast / sound slow". v42ac
+    // ignores that stale file entirely: correction is always enabled, and
+    // AVSync now EMA-smooths drift so it converges instead of oscillating.
     {
-        BOOL pure = NO;
+        [AVSync setCorrectionEnabled:YES];
         NSString *pf = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v24_pure_audio.txt"];
-        NSString *ps = [NSString stringWithContentsOfFile:pf encoding:NSUTF8StringEncoding error:nil];
-        ps = [ps stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([ps hasPrefix:@"1"]) pure = YES;
-        [AVSync setCorrectionEnabled:!pure];   // correction OFF only in pure mode
-        V41Log("AUDIO MODE pure24=%d (correction=%d) file=%s\n",
-               pure ? 1 : 0, [AVSync correctionEnabled] ? 1 : 0,
+        V41Log("AUDIO MODE v42ac correction=1 (forced, stale pure file ignored) file=%s\n",
                [pf UTF8String]);
     }
     @try {
