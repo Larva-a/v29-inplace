@@ -39,7 +39,13 @@ static const double kMaxTrustMs = 150.0;
 // correction (applied=872 per 12s on WeChat) was the source of the audible
 // splice clicks. When disabled, drift is still measured/logged, but no frames
 // are dropped or repeated, so the PCM handed to the mic stays continuous.
-static BOOL s_correctionEnabled = YES;
+// v42ae: DEFAULT OFF again. Data proof (wechat_v42 (10).txt): applied=6568
+// with r3308/d3260 — thousands of drop/repeat splices with a NET of only 48
+// frames (~0). Pure oscillation: it never converged but created the "ci-la"
+// splice noise viewers hear. v24 (the known-clean build) never cut the PCM.
+// Correction stays available only by writing "2" to Documents/v24_pure_audio.txt
+// for experiments; default is the clean continuous-waveform path.
+static BOOL s_correctionEnabled = NO;
 
 @implementation AVSync {
     pthread_mutex_t _lock;
