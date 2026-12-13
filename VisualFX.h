@@ -31,6 +31,12 @@ void V41FXApplyPixel(void *pixelBuffer, int rotate, int mirror, int noise,
 //   echoGuardGain : 0.0..1.0, applied when policy == OBSNoEcho (1.0 = no duck)
 void V41FXApplyPCM(int16_t *pcm, int bytes, int abnoise, float echoGuardGain);
 
+// v42y PCM passthrough: when ON every optional DSP stage is bypassed so the
+// decoded PCM reaches the speaker / mic hook bit-for-bit (v24-style). Controlled
+// by Documents/v42_passthrough.txt containing "1". Cached after first read.
+int  V41Passthrough(void);
+void V41PassthroughSet(int on);   // test hook; -1 = read from file
+
 #ifdef __cplusplus
 }
 #endif
