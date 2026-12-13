@@ -277,6 +277,17 @@ static void AUInjectOBS(void *ioData, unsigned int frames) {
     g_injectFrames += availFrames;
 }
 
+// v42q: 内录关 = live stream silent. Zero every AudioBuffer so NO room audio
+// leaks to viewers. Local monitor (bus=0) is never touched — the speaker still
+// plays OBS via AudioMonitor.
+static void AUWriteSilence(void *ioData) {
+    AudioBufferList *abl = (AudioBufferList *)ioData;
+    if (!abl) return;
+    for (UInt32 i = 0; i < abl->mNumberBuffers; i++)
+        if (abl->mBuffers[i].mData && abl->mBuffers[i].mDataByteSize)
+            memset(abl->mBuffers[i].mData, 0, abl->mBuffers[i].mDataByteSize);
+}
+
 static int HookedAudioUnitRender(void *au, void *flags, const void *ts,
                                  unsigned int bus, unsigned int frames, void *ioData) {
     // Original FIRST: fills ioData with real mic samples. Must overwrite AFTER.
@@ -287,9 +298,13 @@ static int HookedAudioUnitRender(void *au, void *flags, const void *ts,
     int n = ++g_auRenderCalls;
     if (bus == 1) {
         g_auRenderBusIn++;
-        if (ret == 0 && V41ShouldInjectAudio()) {
-            AUReadFormat(au, bus);
-            AUInjectOBS(ioData, frames);
+        if (ret == 0) {
+            if (V41ShouldMuteLive()) {
+                AUWriteSilence(ioData);            // 内录关: viewer hears nothing
+            } else if (V41ShouldInjectAudio()) {
+                AUReadFormat(au, bus);
+                AUInjectOBS(ioData, frames);       // 内录开: viewer hears OBS
+            }
         }
     } else if (bus == 0) {
         g_auRenderBusOut++;
