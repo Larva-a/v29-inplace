@@ -187,3 +187,31 @@ void V41FXApplyPCM(int16_t *pcm, int bytes, int abnoise, float echoGuardGain) {
         }
     }
 }
+
+// v42y PCM passthrough switch. Read once from Documents/v42_passthrough.txt;
+// "1" (or "on") enables it. -1 forces a re-read, 0/1 forces the value.
+static int s_passthrough = -1;
+int V41Passthrough(void) {
+    if (s_passthrough < 0) {
+        int on = 0;
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/Documents/v42_passthrough.txt", home);
+            FILE *f = fopen(path, "r");
+            if (f) {
+                char buf[64] = {0};
+                size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                buf[got] = 0;
+                // trim leading whitespace
+                const char *p = buf;
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                on = (p[0] == '1' || p[0] == 'o' || p[0] == 'O') ? 1 : 0;
+            }
+        }
+        s_passthrough = on;
+    }
+    return s_passthrough;
+}
+void V41PassthroughSet(int on) { s_passthrough = on < 0 ? -1 : (on ? 1 : 0); }
