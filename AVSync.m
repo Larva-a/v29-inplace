@@ -125,11 +125,13 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     [self recomputeLocked];
     int a = _adjustFrames;
     _adjustFrames = 0;   // never applied twice
-    // v42p: caller applies EXACTLY this many stereo frames (a*4 bytes).
-    // Old code allowed +/-2 here but the caller dropped a whole 1024-frame
-    // AAC block per unit -> 512x overcorrection = audible 21ms click.
-    if (a > 48) a = 48;
-    if (a < -48) a = -48;
+    // v42q: unit is AAC frames (1 = 1024 sample frames = 4096B = 21.33ms).
+    // v42p wrongly treated this as sample frames and the caller applied a*4
+    // bytes -> 1024x too small, A/V drift could never converge. Restored to
+    // AAC-frame units; the caller now applies it in small steps with an
+    // accumulator so correction converges without a 21ms hard cut.
+    if (a > 2) a = 2;
+    if (a < -2) a = -2;
     if (a != 0) {
         _appliedTotal += abs(a);
         if (a < 0) _repeatTotal += -a; else _dropTotal += a;
@@ -177,9 +179,10 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     double overMs = fabs(drift) - kDeadbandMs;
     int frames = (int)floor(overMs / kFrameMs);
     if (frames < 1) frames = 1;
-    // v42p: 48 frames = 1ms per correction (inaudible), still converges
-    // ~40x faster than the old 2-frame step.
-    if (frames > 48) frames = 48;
+    // v42q: AAC-frame units, restored to +/-2 (21-43ms of correction per
+    // tick). The caller spreads it over many small steps with an accumulator,
+    // so convergence stays fast while each audible join is <1.5ms.
+    if (frames > 2) frames = 2;
     _adjustFrames = (drift > 0) ? -frames : frames;
 }
 
