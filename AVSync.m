@@ -54,6 +54,7 @@ static BOOL s_correctionEnabled = YES;
 
     // current signed drift and pending correction
     double _driftMs;
+    double _smoothDriftMs; // v42ac: EMA-filtered drift used for the SIGN decision
     BOOL _haveDrift;      // v42ab: have a trusted (non-glitch) drift sample
     int _adjustFrames;
     int _appliedTotal;   // diagnostics: total frames corrected
@@ -86,7 +87,7 @@ static BOOL s_correctionEnabled = YES;
     _haveVideo = NO; _haveAudio = NO;
     _videoRel = 0; _audioRel = 0;
     _offsetMs = 0; _calibCount = 0; _calibSum = 0; _calibrated = NO;
-    _driftMs = 0; _haveDrift = NO; _adjustFrames = 0;
+    _driftMs = 0; _smoothDriftMs = 0; _haveDrift = NO; _adjustFrames = 0;
     _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
     pthread_mutex_unlock(&_lock);
 }
@@ -207,25 +208,49 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     // it makes the engine issue bursts of drop/repeat -> audible clicks AND
     // makes sync worse. Ignore the outlier; keep the last trusted drift.
     if (_haveDrift && fabs(drift - _driftMs) > 200.0) {
+        // A corrupt outlier: do NOT update either drift value.
         _adjustFrames = 0;
         return;
+    }
+
+    // v42ac DECISION SMOOTHING — the real fix for "picture fast, sound slow".
+    //
+    // Data proof (wechat_v42 (6).txt): over 12s the engine issued
+    // applied=9691 with repeat 6154 / drop 3537 — nearly balanced, so the NET
+    // correction was ~zero and drift never converged (stayed 77ms). Root cause:
+    // video ts updates at 30fps (33ms steps) but audio play-cursor updates at
+    // 47fps (21ms steps). Between video frames _videoRel is frozen while
+    // _audioRel keeps advancing, so raw `drift` ramps up then snaps back every
+    // video frame (a sawtooth). With a 5ms deadband that sawtooth flips sign
+    // constantly -> engine alternates repeat/drop and cancels itself out.
+    //
+    // Fix: low-pass the drift with an EMA BEFORE the sign decision, so we act
+    // on the steady trend, not on the frame-granularity ripple. alpha=0.12:
+    // ~8 video frames to settle, still fast enough to track a real A/V gap.
+    // Raw _driftMs is kept for the log; _smoothDriftMs drives correction.
+    if (!_haveDrift) {
+        _smoothDriftMs = drift;                 // first trusted sample: seed EMA
+    } else {
+        const double alpha = 0.12;
+        _smoothDriftMs = _smoothDriftMs * (1.0 - alpha) + drift * alpha;
     }
     _haveDrift = YES;
     _driftMs = drift;
 
-    if (fabs(drift) <= kDeadbandMs) { _adjustFrames = 0; return; }
+    double decision = _smoothDriftMs;
 
-    // CORRECT SIGN: audio ahead (drift>0) => repeat frames (negative),
-    //               audio behind (drift<0) => drop frames (positive).
-    // One frame per correction, clamp small to avoid audible artifacts.
-    double overMs = fabs(drift) - kDeadbandMs;
+    if (fabs(decision) <= kDeadbandMs) { _adjustFrames = 0; return; }
+
+    // CORRECT SIGN: audio ahead (decision>0) => repeat frames (negative),
+    //               audio behind (decision<0) => drop frames (positive).
+    double overMs = fabs(decision) - kDeadbandMs;
     int frames = (int)floor(overMs / kFrameMs);
     if (frames < 1) frames = 1;
     // v42q: AAC-frame units, restored to +/-2 (21-43ms of correction per
     // tick). The caller spreads it over many small steps with an accumulator,
     // so convergence stays fast while each audible join is <1.5ms.
     if (frames > 2) frames = 2;
-    _adjustFrames = (drift > 0) ? -frames : frames;
+    _adjustFrames = (decision > 0) ? -frames : frames;
 }
 
 - (double)driftMilliseconds {
@@ -253,13 +278,15 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
 - (NSString *)statusLine {
     pthread_mutex_lock(&_lock);
     double d = _driftMs;
+    double sd = _smoothDriftMs;
     double off = _offsetMs;
     int ap = _appliedTotal, rp = _repeatTotal, dp = _dropTotal;
     BOOL cal = _calibrated, hv = _haveVideo, ha = _haveAudio;
+    int adj = _adjustFrames;
     pthread_mutex_unlock(&_lock);
     return [NSString stringWithFormat:
-            @"sync cal=%d v=%d a=%d drift=%.1fms off=%.1fms applied=%d(r%d/d%d)",
-            cal, hv, ha, d, off, ap, rp, dp];
+            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d",
+            cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0];
 }
 
 @end
