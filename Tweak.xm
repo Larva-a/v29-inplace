@@ -40,8 +40,11 @@
 static void V41Log(const char *fmt, ...) {
     const char *home = getenv("HOME");
     char path[V41_LOG_PATH_MAX];
-    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/aweme_v41.txt", home);
-    else snprintf(path, sizeof(path), "/tmp/aweme_v41.txt");
+    // v42m: platform-specific log file so WeChat logs can never be confused
+    // with Douyin's aweme_v41.txt (same sandbox filename previously hid this).
+    const char *fn = (V41DetectPlatform() == V41PlatformWeChat) ? "wechat_v42.txt" : "aweme_v41.txt";
+    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/%s", home, fn);
+    else snprintf(path, sizeof(path), "/tmp/%s", fn);
     FILE *fp = fopen(path, "a");
     if (!fp) return;
     va_list ap; va_start(ap, fmt);
