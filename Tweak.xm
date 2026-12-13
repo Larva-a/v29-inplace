@@ -332,14 +332,24 @@ static void InstallHooks(void) {
     // clean build, never cut the PCM. Opt IN to correction only by writing
     // "2" to v24_pure_audio.txt (for A/B experiments), never by default.
     {
-        BOOL wantCorr = NO;
+        // v42af: A/V alignment moved to the VIDEO side. The audio waveform is
+        // NEVER cut (default) — this is the root cure for the "ci-la" splice
+        // noise. Instead the picture is slowed by repeating a decoded frame
+        // when it runs ahead of the sound. Both default on/pure are controlled
+        // by one file: Documents/v24_pure_audio.txt
+        //   (absent or anything else) = video-hold alignment ON, audio clean
+        //   "1" = PURE: both off (fixed small gap, no hold, no cut)
+        //   "2" = legacy audio-side drop/repeat A/B experiment (not for live)
+        BOOL pure = NO, audioAB = NO;
         NSString *pf = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v24_pure_audio.txt"];
         NSString *ps = [NSString stringWithContentsOfFile:pf encoding:NSUTF8StringEncoding error:nil];
         ps = [ps stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([ps hasPrefix:@"2"]) wantCorr = YES;   // explicit opt-in only
-        [AVSync setCorrectionEnabled:wantCorr];
-        V41Log("AUDIO MODE v42ae correction=%d (default clean, opt-in via file=2) file=%s\n",
-               wantCorr ? 1 : 0, [pf UTF8String]);
+        if ([ps hasPrefix:@"1"]) pure = YES;
+        if ([ps hasPrefix:@"2"]) audioAB = YES;
+        [AVSync setCorrectionEnabled:audioAB];            // audio cut: OFF by default
+        [AVSync setVideoAlignEnabled:(!pure && !audioAB)]; // video hold: ON by default
+        V41Log("AUDIO MODE v42af videoHold=%d audioCut=%d (default: video holds, audio clean) file=%s\n",
+               (!pure && !audioAB) ? 1 : 0, audioAB ? 1 : 0, [pf UTF8String]);
     }
     @try {
         // STEP 1: video hook — platform-aware, always a PRECISE class lookup.
