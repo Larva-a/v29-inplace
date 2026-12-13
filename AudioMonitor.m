@@ -65,6 +65,40 @@ static volatile uint32_t g_totalCB = 0;
 static int16_t g_carry[2 * CARRY_FRAMES];
 static UInt32  g_carryLen = 0;                // valid stereo frames in g_carry
 
+// v42j: cross-buffer seam smoothing. An underrun buffer's tail is looped old
+// audio, and the following buffer starts on fresh speech — the sample values
+// do not line up, producing a full-scale click every MONITOR_BYTES (42.7ms),
+// heard as "哒哒". Keep the last played frame of each buffer and crossfade the
+// first SEAM_FRAMES of the next buffer from that value into fresh data, so the
+// join is always continuous regardless of how the previous buffer was filled.
+#define SEAM_FRAMES 96                        // 2ms @48k
+static int16_t g_lastFrame[2] = {0, 0};       // last played stereo frame
+static int     g_seamReady = 0;
+
+static void smoothSeam(uint8_t *buf) {
+    if (!g_seamReady) { g_seamReady = 1; return; }
+    int16_t *d = (int16_t *)buf;
+    int L = g_lastFrame[0], R = g_lastFrame[1];
+    for (UInt32 f = 0; f < SEAM_FRAMES; f++) {
+        float w = (float)(f + 1) / (float)SEAM_FRAMES;  // 0->1 fade from old into new
+        int ol = (int)(L * (1.0f - w) + (float)d[f * 2] * w);
+        int or_ = (int)(R * (1.0f - w) + (float)d[f * 2 + 1] * w);
+        if (ol > 32767) ol = 32767; else if (ol < -32768) ol = -32768;
+        if (or_ > 32767) or_ = 32767; else if (or_ < -32768) or_ = -32768;
+        d[f * 2]     = (int16_t)ol;
+        d[f * 2 + 1] = (int16_t)or_;
+    }
+}
+
+// Remember the final played frame of this buffer for the next seam.
+static void saveLastFrame(const uint8_t *buf, UInt32 cap) {
+    const int16_t *d = (const int16_t *)buf;
+    UInt32 last = cap / 4;                    // stereo frames in buffer
+    if (last == 0) return;
+    g_lastFrame[0] = d[(last - 1) * 2];
+    g_lastFrame[1] = d[(last - 1) * 2 + 1];
+}
+
 // v42g: one-shot PCM dump. Writes the exact DIGITAL samples handed to the
 // speaker AudioQueue as a standard 48kHz stereo s16 WAV. This settles the
 // "hiss" question definitively:
@@ -198,6 +232,11 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     // Save only the bytes that actually came from the ring, never the padding.
     if (got >= 4) saveCarry(buf->mAudioData, got - (got % 4));
 
+    // v42j: smooth the buffer-to-buffer seam so the looped/underrun tail joins
+    // the next buffer's fresh audio continuously (kills the 42.7ms "哒哒" click).
+    smoothSeam((uint8_t *)buf->mAudioData);
+    saveLastFrame((const uint8_t *)buf->mAudioData, cap);
+
     // v42i: sample-faithful dump (no filter) for any further diagnosis.
     dumpWrite(buf->mAudioData, cap);
 
@@ -311,6 +350,7 @@ static void AQOutputCallback(void *inUserData, AudioQueueRef aq, AudioQueueBuffe
     g_underruns = 0;
     g_totalCB = 0;
     g_carryLen = 0;                           // v42i: reset underrun carry
+    g_seamReady = 0;                          // v42j: no previous buffer on (re)start
     st = AudioQueueStart(_queue, NULL);
     _running = (st == noErr);
     _starting = NO;
