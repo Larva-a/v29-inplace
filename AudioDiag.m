@@ -21,6 +21,7 @@
 #import "AudioDiag.h"
 #import "AudioPipeline.h"
 #import "PanelUI.h"
+#import "AVSync.h"
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -48,6 +49,63 @@ static void DiagLog(const char *fmt, ...) {
     vfprintf(fp, fmt, ap);
     va_end(ap);
     fclose(fp);
+}
+
+// ---------------------------------------------------------------------------
+// v42t: INJECT-SIDE PCM dump. This is the ONLY signal the live viewers hear.
+// All earlier dumps were of the local SPEAKER monitor (a different path), so
+// they could never show a defect introduced in the injection path itself.
+//   - inject dump CLEAN  -> grit is in WeChat's encoder/acoustic path (can't fix)
+//   - inject dump GRITTY -> defect is in our OBS PCM (I fix it here).
+// Writes the exact interleaved s16 stereo samples we hand to RemoteIO bus=1.
+// ---------------------------------------------------------------------------
+#define INJ_DUMP_LIMIT (48000 * 2 * 2 * 12)   // 12s
+static FILE     *g_injDumpFp = NULL;
+static uint32_t  g_injDumpBytes = 0;
+static int       g_injDumpStopped = 0;
+
+static void injDumpClose(void) {
+    if (!g_injDumpFp) return;
+    if (fseek(g_injDumpFp, 4, SEEK_SET) == 0) {
+        uint32_t rs = 36u + g_injDumpBytes;
+        uint8_t b[4] = {(uint8_t)(rs & 0xff), (uint8_t)((rs >> 8) & 0xff),
+                        (uint8_t)((rs >> 16) & 0xff), (uint8_t)((rs >> 24) & 0xff)};
+        fwrite(b, 1, 4, g_injDumpFp);
+    }
+    if (fseek(g_injDumpFp, 40, SEEK_SET) == 0) {
+        uint8_t b[4] = {(uint8_t)(g_injDumpBytes & 0xff), (uint8_t)((g_injDumpBytes >> 8) & 0xff),
+                        (uint8_t)((g_injDumpBytes >> 16) & 0xff), (uint8_t)((g_injDumpBytes >> 24) & 0xff)};
+        fwrite(b, 1, 4, g_injDumpFp);
+    }
+    fclose(g_injDumpFp);
+    g_injDumpFp = NULL;
+    DiagLog("[DIAG] INJECT dump CLOSE bytes=%u\n", g_injDumpBytes);
+}
+
+static void injDumpWrite(const void *p, UInt32 n) {
+    if (g_injDumpStopped) return;
+    if (g_injDumpBytes >= INJ_DUMP_LIMIT) { g_injDumpStopped = 1; injDumpClose(); return; }
+    if (!g_injDumpFp) {
+        const char *home = getenv("HOME");
+        char path[1024];
+        if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/v42_inject_dump.wav", home);
+        else snprintf(path, sizeof(path), "/tmp/v42_inject_dump.wav");
+        g_injDumpFp = fopen(path, "wb");
+        if (!g_injDumpFp) { DiagLog("[DIAG] INJECT dump OPEN FAIL\n"); return; }
+        uint8_t h[44] = {
+            'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0, 1,0, 2,0,
+            0x80,0xBB,0x00,0x00, 0x00,0xEE,0x02,0x00,
+            4,0, 16,0, 'd','a','t','a', 0,0,0,0
+        };
+        fwrite(h, 1, 44, g_injDumpFp);
+        DiagLog("[DIAG] INJECT dump OPEN %s\n", path);
+    }
+    UInt32 room = INJ_DUMP_LIMIT - g_injDumpBytes;
+    if (n > room) n = room;
+    fwrite(p, 1, n, g_injDumpFp);
+    g_injDumpBytes += n;
+    if (g_injDumpBytes >= INJ_DUMP_LIMIT) { g_injDumpStopped = 1; injDumpClose(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,14 +286,17 @@ static void AUInjectOBS(void *ioData, unsigned int frames) {
         got = want;
     } else {
         if (got > want) got = want;                   // defensive: never overflow
-        memcpy(g_holdBuf, g_obsBuf, (size_t)got);
-        g_holdBytes = got;
-        // v42s: when the ring is only partially filled (0 < got < want),
-        // pad the REST of this block from the held OBS tail. Otherwise the
-        // writer below stops at availFrames and the original mic samples in
-        // the tail survive -> OBS/mic alternation inside ONE 21ms block,
-        // heard as a continuous "ci-la" friction/grit.
-        if (got < want) {
+        // v42t CRITICAL FIX: only promote a COMPLETE block into the hold
+        // buffer. The previous v42s code stored the partial block first and
+        // then used that SAME partial block to pad its own tail. When the RTSP
+        // ring was briefly short, this replayed a tiny fragment thousands of
+        // times across the block -> dense high-frequency "ci-la" / spark grit.
+        if (got >= want) {
+            memcpy(g_holdBuf, g_obsBuf, (size_t)got);
+            g_holdBytes = got;
+        } else if (got > 0) {
+            // Partial ring read: pad the tail from the LAST complete block,
+            // never from this partial one. Smooth the join to kill the click.
             int off = got;
             if (g_holdBytes >= 4) {
                 while (off < want) {
@@ -292,6 +353,12 @@ static void AUInjectOBS(void *ioData, unsigned int frames) {
             }
         }
     }
+    // v42t: dump the OBS PCM we are handing to the mic hook (interleaved s16
+    // stereo @48k). This is the exact digital content viewers receive before
+    // WeChat encodes it. If it is clean -> grit is in WeChat's codec/acoustic
+    // path; if gritty -> it is in our OBS pipeline.
+    injDumpWrite(g_obsBuf, (UInt32)(availFrames * 4));
+
     g_injectCalls++;
     g_injectFrames += availFrames;
 }
@@ -331,6 +398,14 @@ static int HookedAudioUnitRender(void *au, void *flags, const void *ts,
     if (n <= 6 || n % 2000 == 0)
         DiagLog("[DIAG] AURender call=%d bus=%u frames=%u ret=%d injCalls=%d injFrames=%d\n",
                 n, bus, frames, ret, g_injectCalls, g_injectFrames);
+    // v42t: surface the AVSync engine state into the WECHAT log every 2000
+    // renders. (The old AVSYNC apply line went to aweme_v29.txt, which is never
+    // produced on WeChat — so we could never see whether correction ran.)
+    if (n % 2000 == 0) {
+        NSString *sync = [[AVSync shared] statusLine];
+        DiagLog("[DIAG] SYNC %s drift=%.2fms\n",
+                sync ? [sync UTF8String] : "?", [[AVSync shared] driftMilliseconds]);
+    }
     return ret;
 }
 
