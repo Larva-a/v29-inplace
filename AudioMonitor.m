@@ -68,21 +68,34 @@ static UInt32  g_carryLen = 0;                // valid stereo frames in g_carry
 // v42j: cross-buffer seam smoothing. An underrun buffer's tail is looped old
 // audio, and the following buffer starts on fresh speech — the sample values
 // do not line up, producing a full-scale click every MONITOR_BYTES (42.7ms),
-// heard as "哒哒". Keep the last played frame of each buffer and crossfade the
-// first SEAM_FRAMES of the next buffer from that value into fresh data, so the
-// join is always continuous regardless of how the previous buffer was filled.
-#define SEAM_FRAMES 96                        // 2ms @48k
+// heard as "哒哒". Keep the last played frame of each buffer and join the next
+// buffer's first frame to it.
+// v42k: only repair REAL discontinuities. v42j crossfaded every buffer's first
+// 2ms from a fixed value, flattening the waveform (head/mid slope 0.55 vs 1.0)
+// and adding a "processed/unnatural" texture. Now:
+//   - if the join is already continuous (small delta), leave it 100% untouched;
+//   - if it jumps, apply a decaying OFFSET (not a fade-to-constant), which
+//     removes the DC step while preserving the waveform's natural shape.
+#define SEAM_FRAMES 48                        // 1ms repair window
+#define SEAM_THRESH 2500                      // ~-22dBFS: below this the join is natural speech
 static int16_t g_lastFrame[2] = {0, 0};       // last played stereo frame
 static int     g_seamReady = 0;
 
 static void smoothSeam(uint8_t *buf) {
     if (!g_seamReady) { g_seamReady = 1; return; }
     int16_t *d = (int16_t *)buf;
-    int L = g_lastFrame[0], R = g_lastFrame[1];
+    int dL = (int)d[0] - (int)g_lastFrame[0];
+    int dR = (int)d[1] - (int)g_lastFrame[1];
+    // Continuous join: do nothing, keep the original waveform intact.
+    if (dL > -SEAM_THRESH && dL < SEAM_THRESH &&
+        dR > -SEAM_THRESH && dR < SEAM_THRESH) return;
+    // Real discontinuity: subtract a decaying offset so frame 0 lines up with
+    // the previous buffer's last frame, decaying to zero over SEAM_FRAMES.
+    // Unlike a fade-to-constant this keeps the signal's natural slope/texture.
     for (UInt32 f = 0; f < SEAM_FRAMES; f++) {
-        float w = (float)(f + 1) / (float)SEAM_FRAMES;  // 0->1 fade from old into new
-        int ol = (int)(L * (1.0f - w) + (float)d[f * 2] * w);
-        int or_ = (int)(R * (1.0f - w) + (float)d[f * 2 + 1] * w);
+        float w = 1.0f - (float)f / (float)SEAM_FRAMES;  // 1 -> 0
+        int ol = (int)d[f * 2]     - (int)(dL * w);
+        int or_ = (int)d[f * 2 + 1] - (int)(dR * w);
         if (ol > 32767) ol = 32767; else if (ol < -32768) ol = -32768;
         if (or_ > 32767) or_ = 32767; else if (or_ < -32768) or_ = -32768;
         d[f * 2]     = (int16_t)ol;
