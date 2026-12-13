@@ -504,8 +504,15 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     }
     pthread_mutex_unlock(&c->ringLock);
 
-    // Apply panel effects in place (ambient dither + echo-guard ducking).
-    if (n > 0) V41FXApplyPCM((int16_t *)outBuf, n, abnoise, echoGuardGain);
+    // v42u: abnoise dither is DISABLED on the injection path. The "音频底噪
+    // 浮动" panel slider was originally an anti-detection VISUAL gimmick, but
+    // v41 accidentally wired it as ±N white-noise dither on the PCM that
+    // VIEWERS hear. That is a broadband "ci-la / hiss" added to every sample —
+    // and it explains why the local speaker dump (a different path) was clean
+    // while viewers heard grit. v24 (the known-good build) adds NO dither.
+    // Echo-guard ducking (policy 2) is kept; dither is forced OFF regardless
+    // of the saved panel state so a stale abnoise=3 cannot reintroduce it.
+    if (n > 0) V41FXApplyPCM((int16_t *)outBuf, n, 0, echoGuardGain);
 
     // v42r: kill the "spark" click at the block boundary. Every drop/repeat
     // step (and every hold loop) leaves a DC discontinuity at the head of the
