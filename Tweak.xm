@@ -358,11 +358,11 @@ static void InstallHooks(void) {
         // while the controller was actually running. That lie misled log
         // diagnosis. The auto/manual switch lives only in
         // v42_video_delay_frames.txt and is logged as "AUTO"/"MANUAL" there.
-        // v42an: WeChat runs fully pre-tuned with ZERO config files —
-        // audio default 1200ms + video fixed 13 frames balance the platform
-        // video lag (1500 overshot to picture-ahead). Douyin/others unchanged
-        // (500ms + auto lag).
-        V41Log("AUDIO MODE v42an zero-config=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat pre-tuned 1200ms/13f) file=%s\n",
+        // v42ao: WeChat pre-tuned 1200ms + video fixed 13 frames by default,
+        // but a manual knob is now open: Documents/v42_audio_buffer_ms.txt
+        // overrides the default on any platform (live, ~1s). No file = tuned
+        // default. This lets the user fine-tune without a rebuild.
+        V41Log("AUDIO MODE v42ao manual-knob=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
                (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
