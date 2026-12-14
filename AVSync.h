@@ -65,6 +65,8 @@
 + (BOOL)autoAlignEnabled;
 - (double)alignDriftMilliseconds;
 - (int)autoTrimFrames;
+// Clear the integral/trim when the user switches alignment mode.
+- (void)resetAutoAlign;
 
 // Legacy display-only probes (kept for source compatibility).
 - (double)driftMilliseconds;
