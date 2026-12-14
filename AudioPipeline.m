@@ -54,6 +54,14 @@ typedef struct {
     size_t   ringR;
     size_t   ringFill;
     pthread_mutex_t ringLock;
+    // v42aj: target ring fill = injection latency cap. The decoder writes as
+    // fast as RTP packets arrive (no pacing) while this consumer reads at
+    // realtime, so the ring self-fills to its 4s capacity and the viewer hears
+    // audio 4s behind the picture (log proof: RING pull fill=768000=4000ms).
+    // Keep only the most recent targetFillBytes so audio plays near-live.
+    size_t   targetFillBytes;
+    char     bufCfgPath[AP_LOG_PATH_MAX];
+    int      bufCfgTick;
 
     // v42: second ring for the local speaker monitor (inner-record OFF).
     int16_t *monRing;
@@ -417,6 +425,10 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         c->monBytes = 48000 * 2 * 2 * 3;   // v42d: 3s monitor buffer absorbs network jitter
         c->monRing = (int16_t *)malloc(c->monBytes);
         pthread_mutex_init(&c->ringLock, NULL);
+        // v42aj: default injection latency cap 500ms (192000 B/s * 0.5s).
+        // Config file can raise/lower it; see reloadAudioBufConfig.
+        c->targetFillBytes = 48000 * 2 * 2 / 2;  // 500ms = 192000 bytes
+        [self reloadAudioBufConfig];
 
         OSStatus st = AudioFileStreamOpen(c, AFSPropertyListener, AFSPacketListener,
                                           kAudioFileAAC_ADTSType, &c->stream);
@@ -428,6 +440,35 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         }
     }
     return self;
+}
+
+// v42aj: injection latency cap. Read Documents/v42_audio_buffer_ms.txt (ms).
+// 50..4000 accepted; default 500ms. Logged on change + first load.
+- (void)reloadAudioBufConfig {
+    AudioCtx *c = gCtx;
+    if (!c) return;
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_audio_buffer_ms.txt"];
+    snprintf(c->bufCfgPath, sizeof(c->bufCfgPath), "%s", [cfg UTF8String]);
+    NSInteger ms = 500;
+    NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length > 0) {
+        NSInteger v = [s integerValue];
+        if (v >= 50 && v <= 4000) ms = v;
+        else AOLog("AUDIO buf cfg INVALID %ld (using 500) path=%s\n",
+                   (long)v, c->bufCfgPath);
+    }
+    size_t target = (size_t)ms * 192;   // 48000Hz * 2ch * 2B / 1000 = 192 B/ms
+    if (target > c->ringBytes - 8192) target = c->ringBytes - 8192;  // safety margin
+    if (target != c->targetFillBytes) {
+        AOLog("AUDIO buf cfg=%ldms target=%zu (was %zu) path=%s\n",
+              (long)ms, target, c->targetFillBytes, c->bufCfgPath);
+        c->targetFillBytes = target;
+    } else if (c->bufCfgTick <= 50) {
+        AOLog("AUDIO buf cfg=%ldms target=%zu path=%s\n",
+              (long)ms, target, c->bufCfgPath);
+    }
 }
 
 - (void)handleRTPPacket:(const unsigned char *)pkt length:(int)len {
@@ -484,6 +525,25 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
            abnoise:(int)abnoise echoGuardGain:(float)echoGuardGain {
     AudioCtx *c = gCtx;
     if (!c || !c->ring || !outBuf || maxBytes <= 0) return 0;
+
+    // v42aj: reload target-latency config (~1s) and cap the ring fill.
+    // Root cause of "picture fast / sound slow": decoder writes at line rate
+    // with no pacing -> ring sits at full 4s -> injected audio is 4s behind
+    // the zero-buffered in-place picture. Video lag (max ~0.6s) can never
+    // compensate. Fast-forward the stale head so latency = targetFillBytes.
+    if ((++c->bufCfgTick % 50) == 0) [self reloadAudioBufConfig];
+    if (c->targetFillBytes > 0) {
+        pthread_mutex_lock(&c->ringLock);
+        size_t over = (c->ringFill > c->targetFillBytes)
+                    ? (c->ringFill - c->targetFillBytes) : 0;
+        if (over >= 4) {
+            over -= over % 4;                       // whole stereo frames only
+            c->ringR = (c->ringR + over) % c->ringBytes;
+            c->ringFill -= over;
+            c->consumedBytes += (uint64_t)over;     // keep media time consistent
+        }
+        pthread_mutex_unlock(&c->ringLock);
+    }
 
     // v42q SYNC UNIT FIX + SMOOTHED CORRECTION
     // AVSync's "frame" is an AAC access unit = 1024 samples = 4096 bytes
