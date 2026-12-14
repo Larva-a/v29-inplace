@@ -132,6 +132,7 @@ static const int kAutoCooldownFrames = 20;
     int    _autoSteps;        // diagnostics: total lag steps issued
     double _autoBaseMs;       // last fed-forward base lag (audio buffer ms)
     BOOL   _autoHave;         // EMA seeded
+    double _autoRefDiffMs;    // diff at controller start; trim corrects CHANGES
     uint64_t _autoLastVideoTS;// presented TS last tick (stall / repeat detector)
 }
 
@@ -170,7 +171,7 @@ static const int kAutoCooldownFrames = 20;
     _videoDebtMs = 0; _videoRepeats = 0;
     _autoDriftMs = 0; _autoDebtMs = 0; _autoTrimFrames = 0;
     _autoCooldown = 0; _autoStallTicks = 0; _autoSteps = 0; _autoBaseMs = 0;
-    _autoHave = NO; _autoLastVideoTS = 0;
+    _autoHave = NO; _autoLastVideoTS = 0; _autoRefDiffMs = 0;
     pthread_mutex_unlock(&_lock);
 }
 
@@ -223,13 +224,20 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     _autoStallTicks = 0;
 
     double diffMs = (_audioRel - _videoRel) * 1000.0;
-    double d = diffMs - _offsetMs;
-    if (!isfinite(d) || fabs(d) > kAutoTrustMs) {
+    // Do NOT subtract _offsetMs: the legacy calibrator clamps it to +/-40ms
+    // and would erase a genuine multi-hundred-ms physical gap. The initial
+    // gap is instead absorbed by the feed-forward base lag (audio ring ms).
+    // This loop corrects the CHANGE in gap since the controller started, so
+    // slow encoder-clock skew / fps mismatch converges while a constant gap
+    // never gets "learned away" into doing nothing.
+    if (!isfinite(diffMs)) { _autoDebtMs = 0; return; }
+    if (!_autoHave) { _autoRefDiffMs = diffMs; _autoDriftMs = 0; _autoHave = YES; }
+    double d = diffMs - _autoRefDiffMs;
+    if (fabs(d) > kAutoTrustMs) {
         _autoDebtMs = 0;        // reconnect glitch / bogus RTP pair
         return;
     }
-    if (!_autoHave) { _autoDriftMs = d; _autoHave = YES; }
-    else _autoDriftMs = _autoDriftMs * (1.0 - kAutoAlpha) + d * kAutoAlpha;
+    _autoDriftMs = _autoDriftMs * (1.0 - kAutoAlpha) + d * kAutoAlpha;
 
     // Integral control: picture ahead (drift<0) owes lag; sound ahead owes less.
     double e = _autoDriftMs;
@@ -275,6 +283,13 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     int t = _autoTrimFrames;
     pthread_mutex_unlock(&_lock);
     return t;
+}
+- (void)resetAutoAlign {
+    pthread_mutex_lock(&_lock);
+    _autoDriftMs = 0; _autoDebtMs = 0; _autoTrimFrames = 0;
+    _autoCooldown = 0; _autoStallTicks = 0; _autoSteps = 0; _autoHave = NO;
+    _autoLastVideoTS = 0; _autoRefDiffMs = 0;
+    pthread_mutex_unlock(&_lock);
 }
 
 - (void)noteAudioConsumed:(uint64_t)audioRTPTS {
