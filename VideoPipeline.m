@@ -226,6 +226,16 @@ static SDPInfo *parseSDP(NSString *sdp) {
     BOOL _qAutoMode;
     int  _qBaseFrames;                 // feed-forward base (audio ms / frame ms)
     int  _qAutoAudioMs;                // cached audio target latency for logging
+    // v42aq FROZEN FRAME: last successfully presented OBS frame, preserved
+    // across RTSP reconnect / decoder reset. When the queue is empty (no new
+    // decoded frame yet), re-present this instead of returning NO — returning
+    // NO passes the REAL camera through to the viewer. A brief frozen picture
+    // is far better than a camera flash.
+    uint8_t *_frozenY; size_t _frozenRowY;
+    uint8_t *_frozenC; size_t _frozenRowC;
+    size_t  _frozenW, _frozenH;
+    uint64_t _frozenTS;
+    BOOL    _haveFrozen;
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -1381,7 +1391,36 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     // latency (so changing v42_audio_buffer_ms.txt re-aligns the picture by
     // itself), and AVSync adds a slow +/-4 frame integral trim from measured
     // drift. Manual 0..15 from the config file still overrides everything.
-    if (_qCount <= 0 || _qY[0] == NULL || _scaledW != dw || _scaledH != dh) return NO;
+    if (_qCount <= 0 || _qY[0] == NULL || _scaledW != dw || _scaledH != dh) {
+        // v42aq: queue empty during RTSP reconnect / decoder warm-up. Instead
+        // of returning NO (which leaks the real camera to the viewer), present
+        // the last good OBS frame frozen. New frames refill the queue and we
+        // resume live automatically — no camera flash, no viewer-visible gap.
+        [_imageLock lock];
+        BOOL hf = _haveFrozen;
+        uint64_t fts = _frozenTS;
+        [_imageLock unlock];
+        if (hf) {
+            CVPixelBufferLockBaseAddress(dst, 0);
+            uint8_t *dyB = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+            size_t dyR = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+            uint8_t *dcB = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+            size_t dcR = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+            for (size_t r = 0; r < _frozenH; r++)
+                memcpy(dyB + r*dyR, _frozenY + r*_frozenRowY, _frozenW);
+            size_t cBytes = (_frozenW/2) * 2;
+            for (size_t r = 0; r < _frozenH/2; r++)
+                memcpy(dcB + r*dcR, _frozenC + r*_frozenRowC, cBytes);
+            CVPixelBufferUnlockBaseAddress(dst, 0);
+            _presentedFrameTS = fts;   // freeze the video clock too
+            static int fzLog = 0;
+            if (++fzLog <= 3 || fzLog % 150 == 0)
+                V28Log("INPLACE FREEZE (queue empty, no camera leak) size=%zux%zu fTS=%llu\n",
+                       _frozenW, _frozenH, (unsigned long long)fts);
+            return YES;
+        }
+        return NO;  // never had a frame yet (startup) — nothing to freeze
+    }
     int trim = 0;
     if (_qAutoMode) {
         int aMs = [[AudioPipeline sharedPipeline] targetLatencyMs];
@@ -1434,6 +1473,27 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
         memcpy(dcBase + r*dcRow, pc + r*_scaledRowC, cBytes);
     }
     CVPixelBufferUnlockBaseAddress(dst, 0);
+
+    // v42aq: refresh the freeze snapshot from what we just presented, so a
+    // later disconnect always has the latest live frame ready to hold.
+    [_imageLock lock];
+    if (!_frozenY || _frozenW != dw || _frozenH != dh) {
+        free(_frozenY); free(_frozenC);
+        _frozenRowY = dw;
+        _frozenRowC = (dw/2) * 2;
+        _frozenY = (uint8_t *)malloc(_frozenRowY * dh);
+        _frozenC = (uint8_t *)malloc(_frozenRowC * (dh/2));
+        _frozenW = dw; _frozenH = dh;
+    }
+    if (_frozenY && _frozenC) {
+        for (size_t r = 0; r < dh; r++)
+            memcpy(_frozenY + r*_frozenRowY, py + r*_scaledRowY, dw);
+        for (size_t r = 0; r < dh/2; r++)
+            memcpy(_frozenC + r*_frozenRowC, pc + r*_scaledRowC, (dw/2)*2);
+        _frozenTS = _presentedFrameTS;
+        _haveFrozen = YES;
+    }
+    [_imageLock unlock];
 
     static int logN = 0;
     if (++logN <= 3 || logN % 300 == 0) {
