@@ -348,7 +348,7 @@ static void InstallHooks(void) {
         if ([ps hasPrefix:@"2"]) audioAB = YES;
         [AVSync setCorrectionEnabled:audioAB];            // audio cut: OFF by default
         [AVSync setVideoAlignEnabled:(!pure && !audioAB)]; // video hold: ON by default
-        V41Log("AUDIO MODE v42af videoHold=%d audioCut=%d (default: video holds, audio clean) file=%s\n",
+        V41Log("AUDIO MODE v42aj videoHold=%d audioCut=%d (ring target latency cap ON) file=%s\n",
                (!pure && !audioAB) ? 1 : 0, audioAB ? 1 : 0, [pf UTF8String]);
     }
     @try {
