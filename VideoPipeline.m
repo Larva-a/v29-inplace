@@ -217,6 +217,8 @@ static SDPInfo *parseSDP(NSString *sdp) {
     int  _qHead;                       // next slot to write on new decoded frame
     int  _qCount;                      // slots filled so far (<= CAP)
     int  _qDelayFrames;                // how many frames to lag (from config)
+    char _qCfgPath[V28_LOG_PATH_MAX];  // v42ai: cached config path (real sandbox)
+    int  _qCfgTick;                    // v42ai: throttle live config re-reads
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -269,6 +271,42 @@ static void VTOutputCallback(void *refCon,
     return inst;
 }
 
+// v42ai: live-reload the delay config so editing the file takes effect within
+// ~1s WITHOUT restarting WeChat. Uses NSHomeDirectory() (the verified sandbox
+// path used by PanelUI/dump code), with getenv("HOME") as fallback. Logs the
+// exact path + parsed value so a wrong file location is immediately visible.
+- (void)reloadDelayConfig {
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_video_delay_frames.txt"];
+    snprintf(_qCfgPath, sizeof(_qCfgPath), "%s", [cfg fileSystemRepresentation]);
+    FILE *fp = fopen(_qCfgPath, "r");
+    if (!fp) {
+        // one-time log per value change: path + "NOT FOUND"
+        static int lastMiss = -1;
+        if (lastMiss != 0) {
+            V28Log("INPLACE delay cfg NOT FOUND path=%s (using %d)\n", _qCfgPath, _qDelayFrames);
+            lastMiss = 0;
+        }
+        return;
+    }
+    int v = -1;
+    int n = fscanf(fp, "%d", &v);
+    fclose(fp);
+    static int lastVal = -999;
+    if (n == 1 && v >= 0 && v < V42Q_CAP) {
+        if (v != _qDelayFrames || v != lastVal) {
+            V28Log("INPLACE delay cfg=%d (was %d) path=%s\n", v, _qDelayFrames, _qCfgPath);
+        }
+        _qDelayFrames = v;
+        lastVal = v;
+    } else {
+        if (lastVal != -2) {
+            V28Log("INPLACE delay cfg INVALID n=%d v=%d path=%s\n", n, v, _qCfgPath);
+        }
+        lastVal = -2;
+    }
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -293,18 +331,9 @@ static void VTOutputCallback(void *refCon,
         for (int i = 0; i < V42Q_CAP; i++) { _qY[i] = NULL; _qC[i] = NULL; _qTS[i] = 0; }
         _qHead = 0; _qCount = 0;
         _qDelayFrames = 3;   // default: picture lags 3 frames (~100ms @30fps)
-        const char *home = getenv("HOME");
-        if (home && home[0]) {
-            char cfg[V28_LOG_PATH_MAX];
-            snprintf(cfg, sizeof(cfg), "%s/Documents/v42_video_delay_frames.txt", home);
-            FILE *fp = fopen(cfg, "r");
-            if (fp) {
-                int v = -1;
-                if (fscanf(fp, "%d", &v) == 1 && v >= 0 && v < V42Q_CAP) _qDelayFrames = v;
-                fclose(fp);
-                V28Log("INPLACE video delay frames=%d (from config)\n", _qDelayFrames);
-            }
-        }
+        _qCfgTick = 0;
+        _qCfgPath[0] = '\0';
+        [self reloadDelayConfig];
     }
     return self;
 }
@@ -1217,6 +1246,9 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
         _qC  = (uint8_t **)calloc(V42Q_CAP, sizeof(uint8_t *));
         _qTS = (uint64_t *)calloc(V42Q_CAP, sizeof(uint64_t));
     }
+    // v42ai: live-reload delay config ~once per second so editing the file
+    // takes effect without restarting WeChat.
+    if (++_qCfgTick >= 30) { _qCfgTick = 0; [self reloadDelayConfig]; }
     OSType df = CVPixelBufferGetPixelFormatType(dst);
     size_t dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
     BOOL d420 = (df == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
