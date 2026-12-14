@@ -348,8 +348,14 @@ static void InstallHooks(void) {
         if ([ps hasPrefix:@"2"]) audioAB = YES;
         [AVSync setCorrectionEnabled:audioAB];            // audio cut: OFF by default
         [AVSync setVideoAlignEnabled:(!pure && !audioAB)]; // video hold: ON by default
-        V41Log("AUDIO MODE v42aj videoHold=%d audioCut=%d (ring target latency cap ON) file=%s\n",
-               (!pure && !audioAB) ? 1 : 0, audioAB ? 1 : 0, [pf UTF8String]);
+        // v42ak: automatic A/V alignment ON by default (picture lag tracks the
+        // physical audio ring latency + a slow drift-derived trim). Pure mode
+        // ("1") disables it; legacy audio-cut mode ("2") disables it so the
+        // A/B experiment is untouched.
+        [AVSync setAutoAlignEnabled:(!pure && !audioAB)];
+        V41Log("AUDIO MODE v42ak autoAlign=%d videoHold=%d audioCut=%d (ring latency cap + auto lag) file=%s\n",
+               (!pure && !audioAB) ? 1 : 0, (!pure && !audioAB) ? 1 : 0,
+               audioAB ? 1 : 0, [pf UTF8String]);
     }
     @try {
         // STEP 1: video hook — platform-aware, always a PRECISE class lookup.
