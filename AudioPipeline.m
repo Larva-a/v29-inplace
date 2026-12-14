@@ -426,13 +426,13 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         c->monBytes = 48000 * 2 * 2 * 3;   // v42d: 3s monitor buffer absorbs network jitter
         c->monRing = (int16_t *)malloc(c->monBytes);
         pthread_mutex_init(&c->ringLock, NULL);
-        // v42am: platform-aware DEFAULT injection latency. WeChat's video
-        // path runs ~1s behind its audio path (measured: viewer heard sound
-        // ~1s early even though injection-point ad was +/-40ms). Pre-delay
-        // the injected audio on WeChat so no config file is ever needed.
+        // v42an: platform-aware DEFAULT injection latency. WeChat's video
+        // path runs behind its audio path (measured: at 500ms the viewer heard
+        // sound early; at 1500ms the picture ended up ahead of sound). 1200ms
+        // sits between those two observations. Pre-delay the injected audio
+        // on WeChat so no config file is ever needed.
         // Douyin keeps 500ms (its A/V was already aligned).
-        // A config file, if present, still overrides this default.
-        int defMs = (V41DetectPlatform() == V41PlatformWeChat) ? 1500 : 500;
+        int defMs = (V41DetectPlatform() == V41PlatformWeChat) ? 1200 : 500;
         AOLog("AUDIO default latency platform=%d ms=%d\n",
               (int)V41DetectPlatform(), defMs);
         c->targetFillBytes = (size_t)defMs * 192;   // 192 B/ms @48k s16 stereo
@@ -458,12 +458,12 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
     NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_audio_buffer_ms.txt"];
     snprintf(c->bufCfgPath, sizeof(c->bufCfgPath), "%s", [cfg UTF8String]);
-    // v42am: WeChat is ZERO-CONFIG — ignore any stale v42_audio_buffer_ms.txt
-    // left behind by earlier experiments (a leftover 500 would cancel the
-    // built-in 1500 and reintroduce the ~1s error). Force the tuned default.
+    // v42an: WeChat is ZERO-CONFIG — ignore any stale v42_audio_buffer_ms.txt
+    // left behind by earlier experiments (a leftover value would cancel the
+    // built-in default and reintroduce the A/V error). Force the tuned value.
     // Other platforms keep the legacy file override behaviour.
     BOOL isWeChat = (V41DetectPlatform() == V41PlatformWeChat);
-    NSInteger ms = isWeChat ? 1500 : 500;
+    NSInteger ms = isWeChat ? 1200 : 500;
     if (!isWeChat) {
         NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
         s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
