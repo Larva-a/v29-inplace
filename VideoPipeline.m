@@ -304,6 +304,7 @@ static void VTOutputCallback(void *refCon,
     if (!wantAuto) {
         int v = [t intValue];
         if (v == -1) wantAuto = YES;
+        else if ([low hasPrefix:@"off"]) manualVal = 0;   // off = no lag, no auto
         else if (v >= 0 && v < V42Q_CAP) manualVal = v;
     }
 
@@ -311,6 +312,7 @@ static void VTOutputCallback(void *refCon,
     static int lastManual = -999;
     if (wantAuto) {
         if (!_qAutoMode || lastMode != 1) {
+            [[AVSync shared] resetAutoAlign];   // fresh integral on mode switch
             V28Log("INPLACE delay AUTO path=%s (audio-lag feed-forward + AVSync trim)\n", _qCfgPath);
         }
         _qAutoMode = YES;
