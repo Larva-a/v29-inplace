@@ -353,8 +353,13 @@ static void InstallHooks(void) {
         // Deliberately NOT tied to the legacy v24_pure_audio.txt: a stale "1"
         // there used to silently disable alignment and confuse testing.
         [AVSync setAutoAlignEnabled:YES];
-        V41Log("AUDIO MODE v42ak autoAlign=%d videoHold=%d audioCut=%d (ring latency cap + auto lag) file=%s\n",
-               (!pure && !audioAB) ? 1 : 0, (!pure && !audioAB) ? 1 : 0,
+        // v42al: autoAlign is UNCONDITIONAL, so log the real value (1), not
+        // (!pure && !audioAB) — the old line read autoAlign=0 in pure mode
+        // while the controller was actually running. That lie misled log
+        // diagnosis. The auto/manual switch lives only in
+        // v42_video_delay_frames.txt and is logged as "AUTO"/"MANUAL" there.
+        V41Log("AUDIO MODE v42al autoAlign=1 videoHold=%d audioCut=%d (ring latency cap + auto lag) file=%s\n",
+               (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
     @try {
