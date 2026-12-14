@@ -782,6 +782,13 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     if (c->stream) AudioFileStreamParseBytes(c->stream, 0, NULL, kAudioFileStreamParseFlag_Discontinuity);
 }
 
+- (int)targetLatencyMs {
+    AudioCtx *c = gCtx;
+    if (!c) return 500;
+    // 192 bytes = 1ms of s16 stereo @48kHz
+    return (int)(c->targetFillBytes / 192);
+}
+
 - (int)decodedAudioFrames { return gCtx ? gCtx->decodedFrames : 0; }
 - (int)audioRTSPackets { return gCtx ? gCtx->rtpPackets : 0; }
 - (NSString *)audioLastError { return gCtx ? gCtx->lastError : nil; }
