@@ -16,6 +16,7 @@
 #import "AudioPipeline.h"
 #import "AVSync.h"
 #import "VisualFX.h"
+#import "PlatformAdapter.h"   // v42am: platform-specific default latency
 
 #import <AudioToolbox/AudioToolbox.h>
 
@@ -425,9 +426,16 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
         c->monBytes = 48000 * 2 * 2 * 3;   // v42d: 3s monitor buffer absorbs network jitter
         c->monRing = (int16_t *)malloc(c->monBytes);
         pthread_mutex_init(&c->ringLock, NULL);
-        // v42aj: default injection latency cap 500ms (192000 B/s * 0.5s).
-        // Config file can raise/lower it; see reloadAudioBufConfig.
-        c->targetFillBytes = 48000 * 2 * 2 / 2;  // 500ms = 192000 bytes
+        // v42am: platform-aware DEFAULT injection latency. WeChat's video
+        // path runs ~1s behind its audio path (measured: viewer heard sound
+        // ~1s early even though injection-point ad was +/-40ms). Pre-delay
+        // the injected audio on WeChat so no config file is ever needed.
+        // Douyin keeps 500ms (its A/V was already aligned).
+        // A config file, if present, still overrides this default.
+        int defMs = (V41DetectPlatform() == V41PlatformWeChat) ? 1500 : 500;
+        AOLog("AUDIO default latency platform=%d ms=%d\n",
+              (int)V41DetectPlatform(), defMs);
+        c->targetFillBytes = (size_t)defMs * 192;   // 192 B/ms @48k s16 stereo
         [self reloadAudioBufConfig];
 
         OSStatus st = AudioFileStreamOpen(c, AFSPropertyListener, AFSPacketListener,
@@ -450,14 +458,21 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
     NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_audio_buffer_ms.txt"];
     snprintf(c->bufCfgPath, sizeof(c->bufCfgPath), "%s", [cfg UTF8String]);
-    NSInteger ms = 500;
-    NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
-    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (s.length > 0) {
-        NSInteger v = [s integerValue];
-        if (v >= 50 && v <= 4000) ms = v;
-        else AOLog("AUDIO buf cfg INVALID %ld (using 500) path=%s\n",
-                   (long)v, c->bufCfgPath);
+    // v42am: WeChat is ZERO-CONFIG — ignore any stale v42_audio_buffer_ms.txt
+    // left behind by earlier experiments (a leftover 500 would cancel the
+    // built-in 1500 and reintroduce the ~1s error). Force the tuned default.
+    // Other platforms keep the legacy file override behaviour.
+    BOOL isWeChat = (V41DetectPlatform() == V41PlatformWeChat);
+    NSInteger ms = isWeChat ? 1500 : 500;
+    if (!isWeChat) {
+        NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
+        s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length > 0) {
+            NSInteger v = [s integerValue];
+            if (v >= 50 && v <= 4000) ms = v;
+            else AOLog("AUDIO buf cfg INVALID %ld (using 500) path=%s\n",
+                       (long)v, c->bufCfgPath);
+        }
     }
     size_t target = (size_t)ms * 192;   // 48000Hz * 2ch * 2B / 1000 = 192 B/ms
     if (target > c->ringBytes - 8192) target = c->ringBytes - 8192;  // safety margin
