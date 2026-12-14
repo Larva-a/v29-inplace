@@ -52,6 +52,20 @@
 + (void)setVideoAlignEnabled:(BOOL)on;
 + (BOOL)videoAlignEnabled;
 
+// v42ak AUTOMATIC alignment. Call ONCE per camera frame with newFrame=YES
+// only when a genuinely new decoded source frame arrived. Returns -1 / 0 / +1:
+// how many frames the video queue lag should change this tick.
+//   drift < 0 (picture ahead of sound) -> +1 (lag more)
+//   drift > 0 (sound ahead of picture) -> -1 (lag less)
+// This uses a RAW, trust-gated-by-itself drift, independent of the legacy
+// audio-side correction engine (which freezes >150ms and cannot see a real
+// 300-400ms physical ring gap). No audio sample is ever cut.
+- (int)autoVideoLagDeltaForNewFrame:(BOOL)newFrame;
++ (void)setAutoAlignEnabled:(BOOL)on;
++ (BOOL)autoAlignEnabled;
+- (double)alignDriftMilliseconds;
+- (int)autoTrimFrames;
+
 // Legacy display-only probes (kept for source compatibility).
 - (double)driftMilliseconds;
 - (int)pcmFrameAdjustment;
