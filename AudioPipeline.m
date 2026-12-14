@@ -458,21 +458,19 @@ static void HandleAudioPayload(const uint8_t *payload, int payloadLen, uint64_t 
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
     NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_audio_buffer_ms.txt"];
     snprintf(c->bufCfgPath, sizeof(c->bufCfgPath), "%s", [cfg UTF8String]);
-    // v42an: WeChat is ZERO-CONFIG — ignore any stale v42_audio_buffer_ms.txt
-    // left behind by earlier experiments (a leftover value would cancel the
-    // built-in default and reintroduce the A/V error). Force the tuned value.
-    // Other platforms keep the legacy file override behaviour.
+    // v42ao: platform-aware default. WeChat 1200ms / others 500ms. A config
+    // file, if present, overrides the default on ANY platform — this gives the
+    // user a manual knob: no file = auto tuned default, file = manual latency.
+    // Live re-read every ~1s, so editing the file takes effect without restart.
     BOOL isWeChat = (V41DetectPlatform() == V41PlatformWeChat);
     NSInteger ms = isWeChat ? 1200 : 500;
-    if (!isWeChat) {
-        NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
-        s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (s.length > 0) {
-            NSInteger v = [s integerValue];
-            if (v >= 50 && v <= 4000) ms = v;
-            else AOLog("AUDIO buf cfg INVALID %ld (using 500) path=%s\n",
-                       (long)v, c->bufCfgPath);
-        }
+    NSString *s = [NSString stringWithContentsOfFile:cfg encoding:NSUTF8StringEncoding error:nil];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length > 0) {
+        NSInteger v = [s integerValue];
+        if (v >= 50 && v <= 4000) ms = v;
+        else AOLog("AUDIO buf cfg INVALID %ld (using default %ld) path=%s\n",
+                   (long)v, (long)ms, c->bufCfgPath);
     }
     size_t target = (size_t)ms * 192;   // 48000Hz * 2ch * 2B / 1000 = 192 B/ms
     if (target > c->ringBytes - 8192) target = c->ringBytes - 8192;  // safety margin
