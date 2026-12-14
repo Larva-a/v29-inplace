@@ -305,7 +305,12 @@ static void VTOutputCallback(void *refCon,
         int v = [t intValue];
         if (v == -1) wantAuto = YES;
         else if ([low hasPrefix:@"off"]) manualVal = 0;   // off = no lag, no auto
-        else if (v >= 0 && v < V42Q_CAP) manualVal = v;
+        else if (v >= 0) {
+            // v42al: clamp instead of reject. A value >= V42Q_CAP (e.g. 20)
+            // used to leave manualVal=-1 -> lag clamped to 0 -> NO delay at
+            // all, the exact opposite of "more lag" the user intended.
+            manualVal = (v < V42Q_CAP) ? v : (V42Q_CAP - 1);
+        }
     }
 
     static int lastMode = -1;
@@ -1357,7 +1362,22 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
         _qAutoAudioMs = aMs;
         // OBS is 24fps => one frame = 41.67ms (90000/24 = 3750 RTP ticks).
         int base = (int)floor((double)aMs / (1000.0/24.0) + 0.5);
-        if (base > V42Q_CAP - 1) base = V42Q_CAP - 1;
+        // v42al: the queue can only hold V42Q_CAP-1 lag frames (~625ms @24fps).
+        // Audio buffer can be set up to 4000ms; beyond the queue's reach the
+        // picture physically cannot follow and the log would otherwise still
+        // read "base=15" as if aligned. Warn once per value so the user knows
+        // the real limit instead of chasing a ghost "picture fast" symptom.
+        int capFrames = V42Q_CAP - 1;
+        if (base > capFrames) {
+            static int lastWarnMs = -1;
+            if (aMs != lastWarnMs) {
+                V28Log("INPLACE WARN audio buffer %dms exceeds video queue max ~%dms; "
+                       "picture cannot fully follow, lower v42_audio_buffer_ms.txt\n",
+                       aMs, (int)(capFrames * (1000.0/24.0)));
+                lastWarnMs = aMs;
+            }
+            base = capFrames;
+        }
         _qBaseFrames = base;
         trim = [[AVSync shared] autoTrimFrames];
         _qDelayFrames = base + trim;
