@@ -49,6 +49,10 @@
 // Reset decoder/ring on RTSP reconnect.
 - (void)resetAudio;
 
+// v42aj: reload target injection latency (ms) from
+// Documents/v42_audio_buffer_ms.txt (50..4000, default 500).
+- (void)reloadAudioBufConfig;
+
 // Diagnostics
 - (int)decodedAudioFrames;
 - (int)audioRTSPackets;
