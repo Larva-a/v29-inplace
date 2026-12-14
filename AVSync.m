@@ -64,6 +64,33 @@ static BOOL s_correctionEnabled = NO;
 // "pure" mode (write "1" to v24_pure_audio.txt) turns BOTH off.
 static BOOL s_videoAlignEnabled = YES;
 
+// v42ak: automatic alignment. Default ON. The video queue lag is driven by a
+// slow integral controller on the measured A/V drift so the user no longer
+// has to hand-edit v42_video_delay_frames.txt. We still never cut audio.
+static BOOL s_autoAlignEnabled = YES;
+// One video frame at OBS's measured 24fps = 41.7ms (90kHz ts / 3750).
+static const double kAutoFrameMs = 41.6667;
+// EMA alpha: ~7 video frames to settle; slow enough to reject the 21ms audio
+// vs 42ms video sample-rate sawtooth that made the old engine oscillate.
+static const double kAutoAlpha = 0.15;
+// Deadband: ignore |drift| below this — jitter, not a real gap.
+static const double kAutoDeadbandMs = 18.0;
+// Wide trust band: a REAL physical gap (500ms ring vs 125ms video lag) can be
+// 300-400ms. The legacy 150ms band was tuned for audio splice safety and
+// froze exactly the gap we now need to correct. Still reject >1200ms as a
+// reconnect glitch / stuck video clock.
+static const double kAutoTrustMs = 1200.0;
+// Integral state is bounded: at most +/-4 frames of trim on top of the
+// feed-forward base lag computed from the audio buffer size.
+static const int kAutoTrimMax = 4;
+// Cooldown between lag steps (~0.8s at 24fps) prevents hunting.
+static const int kAutoCooldownFrames = 20;
+
+// v42ak: internal locked tick — declaration so noteVideoPresented can call it.
+@interface AVSync ()
+- (void)autoTickLockedWithTS:(uint64_t)videoTS;
+@end
+
 @implementation AVSync {
     pthread_mutex_t _lock;
 
@@ -96,12 +123,24 @@ static BOOL s_videoAlignEnabled = YES;
     // v42af video-side alignment state
     double _videoDebtMs;  // accumulated picture-ahead time owed as frame repeats
     int _videoRepeats;    // diagnostics: total video frames repeated
+    // v42ak automatic-align controller state
+    double _autoDriftMs;      // EMA of raw (diff - offset)
+    double _autoDebtMs;       // integral of picture-ahead time, in ms
+    int    _autoTrimFrames;   // accumulated lag trim, clamped +/-kAutoTrimMax
+    int    _autoCooldown;     // frames remaining before another step is allowed
+    int    _autoStallTicks;   // consecutive camera frames with no new decoded frame
+    int    _autoSteps;        // diagnostics: total lag steps issued
+    double _autoBaseMs;       // last fed-forward base lag (audio buffer ms)
+    BOOL   _autoHave;         // EMA seeded
+    uint64_t _autoLastVideoTS;// presented TS last tick (stall / repeat detector)
 }
 
 + (void)setCorrectionEnabled:(BOOL)on { s_correctionEnabled = on ? YES : NO; }
 + (BOOL)correctionEnabled { return s_correctionEnabled; }
 + (void)setVideoAlignEnabled:(BOOL)on { s_videoAlignEnabled = on ? YES : NO; }
 + (BOOL)videoAlignEnabled { return s_videoAlignEnabled; }
++ (void)setAutoAlignEnabled:(BOOL)on { s_autoAlignEnabled = on ? YES : NO; }
++ (BOOL)autoAlignEnabled { return s_autoAlignEnabled; }
 
 + (instancetype)shared {
     static AVSync *s = nil;
@@ -129,6 +168,9 @@ static BOOL s_videoAlignEnabled = YES;
     _frozen = NO; _frozenTicks = 0;
     _appliedTotal = 0; _repeatTotal = 0; _dropTotal = 0;
     _videoDebtMs = 0; _videoRepeats = 0;
+    _autoDriftMs = 0; _autoDebtMs = 0; _autoTrimFrames = 0;
+    _autoCooldown = 0; _autoStallTicks = 0; _autoSteps = 0; _autoBaseMs = 0;
+    _autoHave = NO; _autoLastVideoTS = 0;
     pthread_mutex_unlock(&_lock);
 }
 
@@ -155,7 +197,84 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     double sec = RelSeconds(videoRTPTS, _videoAnchor) / 90000.0;
     if (sec >= 0) _videoRel = sec;
     [self recomputeLocked];
+    // v42ak: drive the auto-lag controller here, at the video frame cadence,
+    // using the RAW drift (recomputeLocked's legacy trust band deliberately
+    // freezes big gaps; that guard was for the old audio-splice engine).
+    // We must call the internal locked form — do NOT re-lock.
+    [self autoTickLockedWithTS:videoRTPTS];
     pthread_mutex_unlock(&_lock);
+}
+
+// v42ak — INTERNAL, caller holds _lock. One tick per presented video frame.
+- (void)autoTickLockedWithTS:(uint64_t)videoTS {
+    if (!s_autoAlignEnabled || !_calibrated || !_haveVideo || !_haveAudio) {
+        _autoDebtMs = 0;
+        return;
+    }
+    // A repeated presented TS means the source did not deliver a new frame
+    // (stall / hold). Audio keeps advancing while videoRel is frozen, so the
+    // drift ramps up as a FAKE gap. Do not integrate during a stall.
+    BOOL newFrame = (videoTS != _autoLastVideoTS);
+    _autoLastVideoTS = videoTS;
+    if (!newFrame) {
+        if (++_autoStallTicks > 4) _autoDebtMs = 0;
+        return;
+    }
+    _autoStallTicks = 0;
+
+    double diffMs = (_audioRel - _videoRel) * 1000.0;
+    double d = diffMs - _offsetMs;
+    if (!isfinite(d) || fabs(d) > kAutoTrustMs) {
+        _autoDebtMs = 0;        // reconnect glitch / bogus RTP pair
+        return;
+    }
+    if (!_autoHave) { _autoDriftMs = d; _autoHave = YES; }
+    else _autoDriftMs = _autoDriftMs * (1.0 - kAutoAlpha) + d * kAutoAlpha;
+
+    // Integral control: picture ahead (drift<0) owes lag; sound ahead owes less.
+    double e = _autoDriftMs;
+    if (e < -kAutoDeadbandMs)      _autoDebtMs += (-e - kAutoDeadbandMs);
+    else if (e > kAutoDeadbandMs)  _autoDebtMs -= (e - kAutoDeadbandMs);
+    else                           _autoDebtMs *= 0.8;   // leak inside deadband
+    if (_autoDebtMs >  120.0) _autoDebtMs =  120.0;
+    if (_autoDebtMs < -120.0) _autoDebtMs = -120.0;
+
+    if (_autoCooldown > 0) _autoCooldown--;
+    if (_autoCooldown == 0 && fabs(_autoDebtMs) >= kAutoFrameMs) {
+        int step = (_autoDebtMs > 0) ? 1 : -1;
+        int nt = _autoTrimFrames + step;
+        if (nt >  kAutoTrimMax) nt =  kAutoTrimMax;
+        if (nt < -kAutoTrimMax) nt = -kAutoTrimMax;
+        if (nt != _autoTrimFrames) {
+            _autoTrimFrames = nt;
+            _autoDebtMs -= step * kAutoFrameMs;
+            _autoSteps++;
+            _autoCooldown = kAutoCooldownFrames;
+        } else {
+            _autoDebtMs = 0;    // saturated: stop accumulating
+        }
+    }
+}
+
+// Public diagnostics / manual override helpers.
+- (int)autoVideoLagDeltaForNewFrame:(BOOL)newFrame {
+    (void)newFrame;   // ticking happens at noteVideoPresented; kept for API clarity
+    pthread_mutex_lock(&_lock);
+    int t = _autoTrimFrames;
+    pthread_mutex_unlock(&_lock);
+    return t;
+}
+- (double)alignDriftMilliseconds {
+    pthread_mutex_lock(&_lock);
+    double d = _autoDriftMs;
+    pthread_mutex_unlock(&_lock);
+    return d;
+}
+- (int)autoTrimFrames {
+    pthread_mutex_lock(&_lock);
+    int t = _autoTrimFrames;
+    pthread_mutex_unlock(&_lock);
+    return t;
 }
 
 - (void)noteAudioConsumed:(uint64_t)audioRTPTS {
@@ -390,11 +509,14 @@ static double RelSeconds(uint64_t ts, uint64_t anchor) {
     BOOL frz = _frozen; int ftk = _frozenTicks;
     double vdebt = _videoDebtMs; int vrep = _videoRepeats;
     BOOL val = s_videoAlignEnabled;
+    double ad = _autoDriftMs; int atrim = _autoTrimFrames, asteps = _autoSteps;
+    int acool = _autoCooldown, astall = _autoStallTicks;
+    BOOL aen = s_autoAlignEnabled;
     pthread_mutex_unlock(&_lock);
     return [NSString stringWithFormat:
-            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d frz=%d/ft%d val=%d vrep=%d debt=%.1fms",
+            @"sync cal=%d v=%d a=%d drift=%.1fms sm=%.1fms off=%.1fms adj=%d applied=%d(r%d/d%d) corr=%d frz=%d/ft%d val=%d vrep=%d debt=%.1fms auto=%d ad=%.1fms trim=%d steps=%d cool=%d stall=%d",
             cal, hv, ha, d, sd, off, adj, ap, rp, dp, s_correctionEnabled ? 1 : 0, frz ? 1 : 0, ftk,
-            val ? 1 : 0, vrep, vdebt];
+            val ? 1 : 0, vrep, vdebt, aen ? 1 : 0, ad, atrim, asteps, acool, astall];
 }
 
 @end
