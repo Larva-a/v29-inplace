@@ -9,6 +9,7 @@
 #import "VideoPipeline.h"
 #import "AudioPipeline.h"
 #import "AVSync.h"   // v42af: video-side A/V alignment (frame hold decision)
+#import "PlatformAdapter.h"   // v42am: platform-specific default lag
 
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -290,7 +291,11 @@ static void VTOutputCallback(void *refCon,
     NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_video_delay_frames.txt"];
     snprintf(_qCfgPath, sizeof(_qCfgPath), "%s", [cfg fileSystemRepresentation]);
 
-    FILE *fp = fopen(_qCfgPath, "r");
+    // v42am: WeChat ignores any stale v42_video_delay_frames.txt (leftover
+    // trial values like 10/22 kept overriding the tuned default). Force the
+    // built-in fixed 13 frames; other platforms keep the legacy file logic.
+    BOOL configLocked = (V41DetectPlatform() == V41PlatformWeChat);
+    FILE *fp = configLocked ? NULL : fopen(_qCfgPath, "r");
     char tok[32] = {0};
     int have = 0;
     if (fp) {
@@ -299,9 +304,32 @@ static void VTOutputCallback(void *refCon,
     }
     NSString *t = [NSString stringWithUTF8String:tok];
     NSString *low = [t lowercaseString];
-    BOOL wantAuto = !have || [low hasPrefix:@"auto"];
+
+    // v42am: fully automatic, ZERO user action on WeChat. The measured truth
+    // is: WeChat's video path runs ~1s behind its audio path. Its audio buffer
+    // default is pre-delayed 1500ms (see AudioPipeline), so the picture must
+    // sit at a FIXED 13 frames (~542ms) to meet it. Feeding 1500ms through the
+    // old audio->base formula would demand 36 frames — beyond the 15-frame
+    // queue — and the controller's +/-4 trim cannot reach that gap either.
+    // So on WeChat the built-in default is a fixed 13-frame lag (no file
+    // needed). Stale config files are deliberately ignored on WeChat above
+    // so leftover trial values cannot undo the tuned default.
+    BOOL isWeChat = (V41DetectPlatform() == V41PlatformWeChat);
+    BOOL wantAuto;
+    if (!have) {
+        wantAuto = !isWeChat;   // WeChat: built-in fixed 13; others: auto
+    } else {
+        wantAuto = [low hasPrefix:@"auto"];
+    }
     int manualVal = -1;
-    if (!wantAuto) {
+    if (isWeChat && !have) {
+        manualVal = 13;         // tuned default: 13 frames ~= 542ms @24fps
+        static int loggedDefault = 0;
+        if (!loggedDefault) {
+            V28Log("INPLACE delay WeChat DEFAULT=13 (built-in, no config file needed)\n");
+            loggedDefault = 1;
+        }
+    } else if (!wantAuto) {
         int v = [t intValue];
         if (v == -1) wantAuto = YES;
         else if ([low hasPrefix:@"off"]) manualVal = 0;   // off = no lag, no auto
