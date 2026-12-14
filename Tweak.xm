@@ -358,11 +358,10 @@ static void InstallHooks(void) {
         // while the controller was actually running. That lie misled log
         // diagnosis. The auto/manual switch lives only in
         // v42_video_delay_frames.txt and is logged as "AUTO"/"MANUAL" there.
-        // v42ap: WeChat pre-tuned 1200ms + video fixed 13 frames by default.
-        // A/V alignment is now on the floating panel as a live slider
-        // ("声音延后" 200..2200ms + 自动) that writes the override file and
-        // reloads instantly — no file manager needed.
-        V41Log("AUDIO MODE v42ap panel-slider=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
+        // v42aq: freeze-frame fallback — on RTSP reconnect / queue drain,
+        // re-present the last good OBS frame instead of leaking the real
+        // camera. Panel A/V slider (v42ap) and WeChat 1200ms default retained.
+        V41Log("AUDIO MODE v42aq freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
                (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
