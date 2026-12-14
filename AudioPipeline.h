@@ -52,6 +52,10 @@
 // v42aj: reload target injection latency (ms) from
 // Documents/v42_audio_buffer_ms.txt (50..4000, default 500).
 - (void)reloadAudioBufConfig;
+// v42ak: current target injection latency in ms (from targetFillBytes).
+// VideoPipeline uses this as the feed-forward base for auto alignment:
+// video lag (ms) should match the physical audio ring latency.
+- (int)targetLatencyMs;
 
 // Diagnostics
 - (int)decodedAudioFrames;
