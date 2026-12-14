@@ -15,6 +15,7 @@
 #import <Accelerate/Accelerate.h>
 
 #include <errno.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -216,9 +217,14 @@ static SDPInfo *parseSDP(NSString *sdp) {
     uint64_t *_qTS;                    // [V42Q_CAP] RTP TS of each slot
     int  _qHead;                       // next slot to write on new decoded frame
     int  _qCount;                      // slots filled so far (<= CAP)
-    int  _qDelayFrames;                // how many frames to lag (from config)
+    int  _qDelayFrames;                // how many frames to lag (effective value)
     char _qCfgPath[V28_LOG_PATH_MAX];  // v42ai: cached config path (real sandbox)
     int  _qCfgTick;                    // v42ai: throttle live config re-reads
+    // v42ak AUTO alignment: YES = lag auto-computed from audio ring latency +
+    // AVSync integral trim; NO = fixed _qDelayFrames from the config file.
+    BOOL _qAutoMode;
+    int  _qBaseFrames;                 // feed-forward base (audio ms / frame ms)
+    int  _qAutoAudioMs;                // cached audio target latency for logging
     NSLock *_imageLock;
     NSLock *_stateLock;
     NSString *_rtspURL;
@@ -275,35 +281,48 @@ static void VTOutputCallback(void *refCon,
 // ~1s WITHOUT restarting WeChat. Uses NSHomeDirectory() (the verified sandbox
 // path used by PanelUI/dump code), with getenv("HOME") as fallback. Logs the
 // exact path + parsed value so a wrong file location is immediately visible.
+// v42ak config semantics (Documents/v42_video_delay_frames.txt):
+//   absent / "auto" / "-1"  -> AUTO: lag = (audio buffer ms / 41.7) + trim
+//   integer 0..15           -> MANUAL: fixed lag, auto controller disabled
+// Either way the file is re-read ~every second, no restart needed.
 - (void)reloadDelayConfig {
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
     NSString *cfg  = [docs stringByAppendingPathComponent:@"v42_video_delay_frames.txt"];
     snprintf(_qCfgPath, sizeof(_qCfgPath), "%s", [cfg fileSystemRepresentation]);
+
     FILE *fp = fopen(_qCfgPath, "r");
-    if (!fp) {
-        // one-time log per value change: path + "NOT FOUND"
-        static int lastMiss = -1;
-        if (lastMiss != 0) {
-            V28Log("INPLACE delay cfg NOT FOUND path=%s (using %d)\n", _qCfgPath, _qDelayFrames);
-            lastMiss = 0;
-        }
-        return;
+    char tok[32] = {0};
+    int have = 0;
+    if (fp) {
+        if (fscanf(fp, "%31s", tok) == 1) have = 1;
+        fclose(fp);
     }
-    int v = -1;
-    int n = fscanf(fp, "%d", &v);
-    fclose(fp);
-    static int lastVal = -999;
-    if (n == 1 && v >= 0 && v < V42Q_CAP) {
-        if (v != _qDelayFrames || v != lastVal) {
-            V28Log("INPLACE delay cfg=%d (was %d) path=%s\n", v, _qDelayFrames, _qCfgPath);
+    NSString *t = [NSString stringWithUTF8String:tok];
+    NSString *low = [t lowercaseString];
+    BOOL wantAuto = !have || [low hasPrefix:@"auto"];
+    int manualVal = -1;
+    if (!wantAuto) {
+        int v = [t intValue];
+        if (v == -1) wantAuto = YES;
+        else if (v >= 0 && v < V42Q_CAP) manualVal = v;
+    }
+
+    static int lastMode = -1;
+    static int lastManual = -999;
+    if (wantAuto) {
+        if (!_qAutoMode || lastMode != 1) {
+            V28Log("INPLACE delay AUTO path=%s (audio-lag feed-forward + AVSync trim)\n", _qCfgPath);
         }
-        _qDelayFrames = v;
-        lastVal = v;
+        _qAutoMode = YES;
+        lastMode = 1;
     } else {
-        if (lastVal != -2) {
-            V28Log("INPLACE delay cfg INVALID n=%d v=%d path=%s\n", n, v, _qCfgPath);
+        if (_qAutoMode || manualVal != lastManual) {
+            V28Log("INPLACE delay MANUAL=%d path=%s\n", manualVal, _qCfgPath);
         }
-        lastVal = -2;
+        _qAutoMode = NO;
+        _qDelayFrames = manualVal;
+        lastManual = manualVal;
+        lastMode = 0;
     }
 }
 
@@ -330,7 +349,10 @@ static void VTOutputCallback(void *refCon,
         _qTS = (uint64_t *)calloc(V42Q_CAP, sizeof(uint64_t));
         for (int i = 0; i < V42Q_CAP; i++) { _qY[i] = NULL; _qC[i] = NULL; _qTS[i] = 0; }
         _qHead = 0; _qCount = 0;
-        _qDelayFrames = 3;   // default: picture lags 3 frames (~100ms @30fps)
+        _qDelayFrames = 12;  // v42ak: default auto base for 500ms audio @24fps
+        _qAutoMode = YES;
+        _qBaseFrames = 12;
+        _qAutoAudioMs = 500;
         _qCfgTick = 0;
         _qCfgPath[0] = '\0';
         [self reloadDelayConfig];
@@ -1320,8 +1342,24 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
     if (src) CFRelease(src);
 
     // Step 2: pick the presented slot = newest written minus lag frames.
-    // Delay from config file Documents/v42_video_delay_frames.txt (default 3).
+    // v42ak AUTO: base lag is derived from the ACTUAL physical audio ring
+    // latency (so changing v42_audio_buffer_ms.txt re-aligns the picture by
+    // itself), and AVSync adds a slow +/-4 frame integral trim from measured
+    // drift. Manual 0..15 from the config file still overrides everything.
     if (_qCount <= 0 || _qY[0] == NULL || _scaledW != dw || _scaledH != dh) return NO;
+    int trim = 0;
+    if (_qAutoMode) {
+        int aMs = [[AudioPipeline sharedPipeline] targetLatencyMs];
+        if (aMs < 50) aMs = 50;
+        if (aMs > 4000) aMs = 4000;
+        _qAutoAudioMs = aMs;
+        // OBS is 24fps => one frame = 41.67ms (90000/24 = 3750 RTP ticks).
+        int base = (int)floor((double)aMs / (1000.0/24.0) + 0.5);
+        if (base > V42Q_CAP - 1) base = V42Q_CAP - 1;
+        _qBaseFrames = base;
+        trim = [[AVSync shared] autoTrimFrames];
+        _qDelayFrames = base + trim;
+    }
     int lag = _qDelayFrames;
     if (lag < 0) lag = 0;
     if (lag > V42Q_CAP - 1) lag = V42Q_CAP - 1;
@@ -1349,8 +1387,9 @@ static void TSParsePMT(const uint8_t *p, NSUInteger n, TSDemux *ts) {
 
     static int logN = 0;
     if (++logN <= 3 || logN % 300 == 0) {
-        V28Log("INPLACE write dst=%zux%zu gen=%llu qcount=%d lag=%d present=%d pTS=%llu\n",
-               dw, dh, gen, _qCount, lag, present,
+        V28Log("INPLACE write dst=%zux%zu gen=%llu qcount=%d lag=%d(auto=%d base=%d trim=%d audioms=%d ad=%.1f) present=%d pTS=%llu\n",
+               dw, dh, gen, _qCount, lag, _qAutoMode ? 1 : 0, _qBaseFrames, trim,
+               _qAutoAudioMs, [[AVSync shared] alignDriftMilliseconds], present,
                (unsigned long long)_presentedFrameTS);
     }
     return YES;
