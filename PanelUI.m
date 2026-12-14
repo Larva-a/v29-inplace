@@ -139,8 +139,10 @@ static void V41SaveState(void) {
     UIButton   *_jitterBtn;
     UISlider   *_shakeSlider;
     UISlider   *_abSlider;
+    UISlider   *_avSlider;   // v42ap: A/V alignment (audio pre-delay ms)
     UILabel    *_shakeVal;
     UILabel    *_abVal;
+    UILabel    *_avVal;
     NSTimer    *_timer;
     BOOL        _collapsed;
     CGPoint     _panStart;
@@ -188,7 +190,7 @@ static void V41SaveState(void) {
         return;
     }
 
-    CGFloat W = 326.0, H = 322.0;
+    CGFloat W = 326.0, H = 358.0;   // v42ap: +36 for A/V alignment slider row
     CGRect screen = sc.coordinateSpace.bounds;
     _win = [[UIWindow alloc] initWithWindowScene:sc];
     _win.frame = CGRectMake(CGRectGetWidth(screen) - W - 8, 96, W, H);
@@ -292,6 +294,26 @@ static void V41SaveState(void) {
     _abVal.textColor = [UIColor whiteColor]; _abVal.font = [UIFont boldSystemFontOfSize:14];
     [_panel addSubview:_abVal];
 
+    // v42ap: A/V alignment slider — audio pre-delay in ms. Dragging writes
+    // Documents/v42_audio_buffer_ms.txt and reloads live (~instant). "自动"
+    // button deletes the override so the platform default (WeChat 1200) is used.
+    y += 30;
+    UILabel *vl = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 72, 24)];
+    vl.text = @"声音延后"; vl.textColor = [UIColor lightGrayColor]; vl.font = [UIFont systemFontOfSize:12];
+    [_panel addSubview:vl];
+    _avSlider = [[UISlider alloc] initWithFrame:CGRectMake(x+72, y, 138, 24)];
+    _avSlider.minimumValue = 200; _avSlider.maximumValue = 2200;
+    _avSlider.value = (float)[[AudioPipeline sharedPipeline] targetLatencyMs];
+    [_avSlider addTarget:self action:@selector(onAVDelay:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_avSlider];
+    _avVal = [[UILabel alloc] initWithFrame:CGRectMake(x+212, y, 48, 24)];
+    _avVal.textColor = [UIColor colorWithRed:1.0 green:0.85 blue:0.35 alpha:1.0];
+    _avVal.font = [UIFont boldSystemFontOfSize:12];
+    [_panel addSubview:_avVal];
+    UIButton *avAuto = [self button:@"自动" frame:CGRectMake(x+264, y, 42, 24) tag:0 action:@selector(onAVAuto:)];
+    avAuto.titleLabel.font = [UIFont systemFontOfSize:12];
+    avAuto.backgroundColor = [UIColor colorWithRed:0.20 green:0.45 blue:0.75 alpha:1.0];
+
     y += 32;
     _status = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 306, 40)];
     _status.numberOfLines = 2;
@@ -337,6 +359,12 @@ static void V41SaveState(void) {
         : [UIColor darkGrayColor];
     _shakeVal.text = [NSString stringWithFormat:@"%d", g_jitter];
     _abVal.text = [NSString stringWithFormat:@"%d", g_abnoise];
+    // v42ap: reflect live audio latency; don't fight the user while dragging.
+    if (_avSlider && !_avSlider.tracking) {
+        int avMs = (int)[[AudioPipeline sharedPipeline] targetLatencyMs];
+        _avSlider.value = (float)avMs;
+        _avVal.text = [NSString stringWithFormat:@"%d", avMs];
+    }
 
     int vf = (int)[[VideoPipeline sharedPipeline] decodedFrameCount];
     int af = (int)[[AudioPipeline sharedPipeline] decodedAudioFrames];
@@ -470,6 +498,27 @@ static void V41SaveState(void) {
     [self refresh];
 }
 
+// v42ap: audio pre-delay slider. Writes the config file so the value survives
+// the live re-read, AND reloads immediately so dragging takes effect at once.
+- (void)onAVDelay:(UISlider *)s {
+    int ms = (int)s.value;
+    _avVal.text = [NSString stringWithFormat:@"%d", ms];
+    NSString *cfg = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Documents/v42_audio_buffer_ms.txt"];
+    [[NSString stringWithFormat:@"%d", ms] writeToFile:cfg
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [[AudioPipeline sharedPipeline] reloadAudioBufConfig];
+}
+
+// v42ap: remove the override file -> platform built-in default (WeChat 1200).
+- (void)onAVAuto:(UIButton *)b {
+    NSString *cfg = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Documents/v42_audio_buffer_ms.txt"];
+    [[NSFileManager defaultManager] removeItemAtPath:cfg error:nil];
+    [[AudioPipeline sharedPipeline] reloadAudioBufConfig];
+    [self refresh];
+}
+
 - (void)onStatus:(UIButton *)b {
     [self refresh];
 }
@@ -493,6 +542,12 @@ static void V41SaveState(void) {
     g_noise = 0; g_jitter = 5; g_abnoise = 3;
     _shakeSlider.value = g_jitter;
     _abSlider.value = g_abnoise;
+    // v42ap: reset A/V alignment to platform default (remove override file).
+    NSString *cfg = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Documents/v42_audio_buffer_ms.txt"];
+    [[NSFileManager defaultManager] removeItemAtPath:cfg error:nil];
+    [[AudioPipeline sharedPipeline] reloadAudioBufConfig];
+    _avSlider.value = (float)[[AudioPipeline sharedPipeline] targetLatencyMs];
     V41SaveState();
     [self refresh];
 }
@@ -520,7 +575,7 @@ static void V41SaveState(void) {
     [b removeFromSuperview];
     _collapsed = NO;
     CGRect f = _win.frame;
-    f.size = CGSizeMake(326, 322);
+    f.size = CGSizeMake(326, 358);   // v42ap: taller for A/V slider row
     if (f.origin.x + 326 > CGRectGetWidth(_win.windowScene.coordinateSpace.bounds)) {
         f.origin.x = CGRectGetWidth(_win.windowScene.coordinateSpace.bounds) - 326 - 8;
     }
