@@ -371,7 +371,7 @@ static void InstallHooks(void) {
         // v42aq: freeze-frame fallback — on RTSP reconnect / queue drain,
         // re-present the last good OBS frame instead of leaking the real
         // camera. Panel A/V slider (v42ap) and WeChat 1200ms default retained.
-        V41Log("AUDIO MODE v42ar multiAudioDelegate=1 freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
+        V41Log("AUDIO MODE v42as audioUnitAllPlatform=1 multiAudioDelegate=1 freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
                (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
@@ -436,14 +436,17 @@ static void InstallHooks(void) {
         [[V41Core shared] start];
         V41Log("STEP4 session started url=%s\n", [[[V41Core shared] resolveURL] UTF8String]);
 
-        // STEP 5 (v42n): WeChat-only audio-path diagnostic. LOG ONLY — installs
-        // probes on AudioUnitRender / AVAudioEngine / AVAudioRecorder / AVAudioSession
-        // to discover which capture API WeChat Channels actually uses. Douyin path
-        // never reaches this call, so Douyin behaviour is unchanged.
-        if (plat == V41PlatformWeChat) {
-            V41AudioDiagInstall();
-            V41Log("STEP5 audio diag installed (WeChat)\n");
-        }
+        // STEP 5 (v42as): AudioUnitRender bus=1 injection. WeChat proved this is
+        // the live mic path (RemoteIO), and the AVCaptureAudioDataOutput delegate
+        // hook NEVER fires on Douyin either (v42ar log: AUDIO delegate hooked=0,
+        // AUDIO call=0 across 3 logs, while VIDEO call=24896). So Douyin live
+        // audio also bypasses AVCaptureAudioDataOutput -> route it through the
+        // SAME verified AudioUnit path. Gate (V41ShouldInjectAudio/MuteLive) is
+        // panel-state based, NOT platform based, so both platforms are safe.
+        // Diag log is platform-split (aweme_v41 / wechat_v42) so they stay separate.
+        V41AudioDiagInstall();
+        V41Log("STEP5 audio diag installed (platform=%s, all-platform AudioUnit injection)\n",
+               V41PlatformName(plat));
     } @catch (NSException *e) {
         V41Log("EXCEPTION in InstallHooks: %s\n", [[e reason] UTF8String] ?: "?");
     }
