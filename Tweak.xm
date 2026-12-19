@@ -253,7 +253,16 @@ static IMP g_origSetAudioDelegate = NULL;
 static int g_audioDelegateHooked = 0;
 
 static void InstallCaptureOutputOnDelegate(id delegate) {
-    if (!delegate || g_audioDelegateHooked) return;
+    // v42ar: Douyin rebuilds its audio capture pipeline at live-start and can
+    // install a DIFFERENT AVCaptureAudioDataOutput delegate class than the one
+    // seen at install time. The old one-shot flag (g_audioDelegateHooked) left
+    // that new class unhooked => the live stream kept the REAL mic while video
+    // (hooked separately on a private class) still showed OBS. Symptom: picture
+    // OK, viewers hear room audio, switching background does not help.
+    // Fix: hook EVERY delegate class. The orig==V41CaptureOutput test below is
+    // the idempotent guard (a class already hooked, including one inheriting our
+    // IMP from a superclass, is skipped — no double hook, no double RecordOriginal).
+    if (!delegate) return;
     Class cls = [delegate class];
     if (!cls) return;
     SEL sel = sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:");
@@ -263,8 +272,9 @@ static void InstallCaptureOutputOnDelegate(id delegate) {
     if (!orig || orig == (IMP)V41CaptureOutput) return;
     RecordOriginal(cls, sel, orig);
     method_setImplementation(m, (IMP)V41CaptureOutput);
-    g_audioDelegateHooked = 1;
-    V41Log("AUDIO delegate hooked class=%s orig=%p\n", class_getName(cls), orig);
+    g_audioDelegateHooked++;   // count of hooked delegate classes (diagnostic only)
+    V41Log("AUDIO delegate hooked class=%s orig=%p total=%d\n",
+           class_getName(cls), orig, g_audioDelegateHooked);
 }
 
 static void HookedSetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
@@ -361,7 +371,7 @@ static void InstallHooks(void) {
         // v42aq: freeze-frame fallback — on RTSP reconnect / queue drain,
         // re-present the last good OBS frame instead of leaking the real
         // camera. Panel A/V slider (v42ap) and WeChat 1200ms default retained.
-        V41Log("AUDIO MODE v42aq freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
+        V41Log("AUDIO MODE v42ar multiAudioDelegate=1 freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
                (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
