@@ -22,6 +22,7 @@
 #import "AudioPipeline.h"
 #import "PanelUI.h"
 #import "AVSync.h"
+#import "PlatformAdapter.h"
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -36,13 +37,19 @@
 #include <unistd.h>
 
 // ---------------------------------------------------------------------------
-// log (shares the WeChat log file with Tweak.xm)
+// log (v42as: platform-split — Douyin writes aweme_v41.txt so the AudioUnit
+// injection counters are visible in the SAME log the user exports for Douyin;
+// WeChat keeps wechat_v42.txt). Falls back to the platform's own default when
+// the platform cannot be detected.
 // ---------------------------------------------------------------------------
+static const char *DiagLogName(void) {
+    return (V41DetectPlatform() == V41PlatformWeChat) ? "wechat_v42.txt" : "aweme_v41.txt";
+}
 static void DiagLog(const char *fmt, ...) {
     const char *home = getenv("HOME");
     char path[1024];
-    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/wechat_v42.txt", home);
-    else snprintf(path, sizeof(path), "/tmp/wechat_v42.txt");
+    if (home && home[0]) snprintf(path, sizeof(path), "%s/Documents/%s", home, DiagLogName());
+    else snprintf(path, sizeof(path), "/tmp/%s", DiagLogName());
     FILE *fp = fopen(path, "a");
     if (!fp) return;
     va_list ap; va_start(ap, fmt);
@@ -59,7 +66,7 @@ static const char *DiagHome(void) {
     return (h && h[0]) ? h : "/tmp";
 }
 static void DiagLogFilePath(char *out, size_t cap) {
-    snprintf(out, cap, "%s/Documents/wechat_v42.txt", DiagHome());
+    snprintf(out, cap, "%s/Documents/%s", DiagHome(), DiagLogName());
 }
 static void DiagDumpFilePath(char *out, size_t cap) {
     snprintf(out, cap, "%s/Documents/v42_inject_dump.wav", DiagHome());
