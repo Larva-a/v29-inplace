@@ -38,6 +38,11 @@ static volatile int   gAutoStopHour    = 0;   // fixed time (mode 2)
 static volatile int   gAutoStopMin     = 0;
 static NSDate        *gAutoStopDeadline = nil; // absolute fire date, nil = no timer
 static BOOL           gAutoStopFired    = NO;  // one-shot guard
+// v47: two-phase end-live state machine. 0 = find & tap the entry (icon X),
+// 1 = entry tapped, now wait for the confirm dialog and tap 结束直播. This
+// prevents re-tapping the entry button over and over (which kept re-opening
+// the dialog instead of confirming it).
+static int            gEndPhase         = 0;
 
 static void V41SaveState(void);   // forward decl (used by V41SetAudioPolicy)
 
@@ -363,34 +368,68 @@ static BOOL V45IsEndLive(NSString *identity) {
     return NO;
 }
 
-// Find the next button to tap. Prefer the confirm dialog button when present;
-// otherwise fall back to any "结束直播" entry button on the live screen.
-static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
+// v47: find the ENTRY button — the icon-only "close/end live" X on the live
+// screen (e.g. IESLiveCloseFragment._clickCloseButton:). Identified by action
+// keywords, NOT by the "结束直播" title (that's the confirm button). Never
+// touches our own panel buttons (they all target V41Panel).
+static UIButton *V47FindEntryButton(void) {
     NSMutableArray *btns = [NSMutableArray array];
     for (UIWindow *w in V44Windows()) V44CollectButtons(w, btns, 0);
-    // v45: keep an icon-only fallback (matched by action name), but never
-    // tap our own panel buttons (they all target V41Panel).
-    UIButton *fallback = nil;
     for (UIButton *b in btns) {
-        NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
-        NSString *acc = b.accessibilityLabel ?: @"";
-        NSString *cls = NSStringFromClass([b class]) ?: @"";
-        NSString *wcls = b.window ? NSStringFromClass([b.window class]) : @"";
-        // never touch our own panel
         NSString *identity = V45ButtonIdentity(b);
         if ([identity rangeOfString:@"V41Panel"].location != NSNotFound) continue;
-        BOOL titled = ([t isEqualToString:@"结束直播"] || [acc isEqualToString:@"结束直播"]);
-        // Confirm dialog: AWEUIButton inside AWEMaskWindow.
-        if (titled && [cls isEqualToString:@"AWEUIButton"] && [wcls isEqualToString:@"AWEMaskWindow"]) {
-            if (kindOut) *kindOut = V44BtnKindConfirm;
+        NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+        NSString *acc = b.accessibilityLabel ?: @"";
+        // exclude the confirm button itself (exact "结束直播")
+        if ([t isEqualToString:@"结束直播"] || [acc isEqualToString:@"结束直播"]) continue;
+        NSString *low = [identity lowercaseString];
+        if ([low rangeOfString:@"clickclose"].location != NSNotFound ||
+            [low rangeOfString:@"iesliveclosefragment"].location != NSNotFound ||
+            [low rangeOfString:@"liveclose"].location != NSNotFound ||
+            [low rangeOfString:@"endlive"].location != NSNotFound ||
+            [low rangeOfString:@"closelive"].location != NSNotFound ||
+            [low rangeOfString:@"stoplive"].location != NSNotFound) {
             return b;
         }
-        // v45: entry button by title/action keywords (covers icon-only buttons).
-        if (!fallback && (titled || V45IsEndLive(identity))) fallback = b;
     }
-    if (fallback) {
-        if (kindOut) *kindOut = V44BtnKindEntry;
-        return fallback;
+    return nil;
+}
+
+// v47: find the CONFIRM button in the "确定结束直播?" dialog. Match by exact
+// title "结束直播" regardless of class/window — the dialog may be AWEUIButton
+// in AWEMaskWindow OR a system UIAlertController button. Excludes our panel.
+static UIButton *V47FindConfirmButton(void) {
+    NSMutableArray *btns = [NSMutableArray array];
+    for (UIWindow *w in V44Windows()) V44CollectButtons(w, btns, 0);
+    for (UIButton *b in btns) {
+        NSString *identity = V45ButtonIdentity(b);
+        if ([identity rangeOfString:@"V41Panel"].location != NSNotFound) continue;
+        NSString *t  = [b titleForState:UIControlStateNormal] ?: @"";
+        NSString *hl = [b titleForState:UIControlStateHighlighted] ?: @"";
+        NSString *acc = b.accessibilityLabel ?: @"";
+        if ([t isEqualToString:@"结束直播"] || [hl isEqualToString:@"结束直播"] ||
+            [acc isEqualToString:@"结束直播"]) return b;
+        // fallback: identity carries the exact Chinese phrase and it's not an
+        // entry (icon) button — covers custom buttons whose title isn't exposed.
+        if ([identity rangeOfString:@"结束直播"].location != NSNotFound &&
+            [identity rangeOfString:@"clickclose"].location == NSNotFound) return b;
+    }
+    return nil;
+}
+
+// v47: two-phase dispatch based on gEndPhase.
+//   phase 0 -> the entry (icon X) that opens the confirm dialog
+//   phase 1 -> the confirm button "结束直播" (never re-taps the entry)
+static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
+    if (gEndPhase == 0) {
+        UIButton *entry = V47FindEntryButton();
+        if (entry) { if (kindOut) *kindOut = V44BtnKindEntry; return entry; }
+        // dialog might already be open (e.g. user opened it manually) — try confirm
+        UIButton *c = V47FindConfirmButton();
+        if (c) { if (kindOut) *kindOut = V44BtnKindConfirm; return c; }
+    } else {
+        UIButton *c = V47FindConfirmButton();
+        if (c) { if (kindOut) *kindOut = V44BtnKindConfirm; return c; }
     }
     if (kindOut) *kindOut = V44BtnKindNone;
     return nil;
@@ -858,7 +897,8 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
 // block: a block that references itself triggers ARC -Warc-retain-cycles,
 // which Theos treats as -Werror. Each hop goes through a weak self.
 - (void)v44PerformEndLive {
-    V44Log(@"performEndLive begin");
+    V44Log(@"performEndLive begin (v47 two-phase)");
+    gEndPhase = 0;   // v47: always start from the entry phase
     if ([NSThread isMainThread]) {
         [self v44EndLiveRound:0];
     } else {
@@ -873,18 +913,20 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     V44BtnKind kind = V44BtnKindNone;
     UIButton *b = V44FindEndButton(&kind);
     if (!b) {
-        V44Log(@"attempt %d: no end-live button found", attempt);
+        V44Log(@"attempt %d: phase=%d no button found", attempt, gEndPhase);
         if (attempt == 0) {
             V44DumpViewTree(@"no end-live button on attempt 0");
             V44Log(@"view tree dumped -> Documents/downlink_scan.txt");
         }
-        if (attempt < 6) [self v44ScheduleRound:attempt + 1 after:0.5];
-        else V44Log(@"FAILED: no 结束直播 button after 6 attempts — was a live actually running?");
+        // phase 1 needs more patience: the confirm dialog animates in.
+        int max = (gEndPhase == 1) ? 14 : 6;
+        if (attempt < max) [self v44ScheduleRound:attempt + 1 after:0.5];
+        else { V44Log(@"FAILED: no button in phase %d after %d attempts", gEndPhase, max); gEndPhase = 0; }
         return;
     }
     NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
-    V44Log(@"attempt %d: tap %@ (title=%@, cls=%@, window=%@)", attempt,
-           (kind == V44BtnKindConfirm ? @"CONFIRM" : @"ENTRY"), t,
+    V44Log(@"attempt %d: phase=%d tap %@ (title=%@, cls=%@, window=%@)", attempt,
+           gEndPhase, (kind == V44BtnKindConfirm ? @"CONFIRM" : @"ENTRY"), t,
            NSStringFromClass([b class]),
            b.window ? NSStringFromClass([b.window class]) : @"?");
     @try {
@@ -893,13 +935,16 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     } @catch (NSException *e) {
         V44Log(@"  tap EXCEPTION: %@", e.reason ?: @"?");
     }
-    // Keep tapping: entry -> dialog -> confirm. Stop after enough rounds.
-    // V44FindEndButton already prefers the AWEMaskWindow confirm button, so
-    // the next round naturally taps it once the dialog appears.
-    if (attempt < 6) {
-        [self v44ScheduleRound:attempt + 1 after:0.6];
+    if (kind == V44BtnKindEntry) {
+        // v47: entry tapped -> switch to confirm phase and RESTART the attempt
+        // budget, so the dialog has full time to appear. Never re-tap entry.
+        gEndPhase = 1;
+        V44Log(@"  entry tapped -> phase 1 (wait for confirm dialog)");
+        [self v44ScheduleRound:0 after:0.7];
     } else {
-        V44Log(@"done (6 attempts). Check the live screen / viewer end.");
+        // confirm tapped -> done.
+        gEndPhase = 0;
+        V44Log(@"  CONFIRM tapped -> live should end. done.");
     }
 }
 
