@@ -742,54 +742,57 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
 // Tap the end-live button(s). Sequence: find any "结束直播" entry and tap it
 // (opens the confirm dialog), then find the AWEUIButton confirm in AWEMaskWindow
 // and tap it. Retries a few times because the dialog appears asynchronously.
+// Recursive retry implemented as an instance method, NOT a self-capturing
+// block: a block that references itself triggers ARC -Warc-retain-cycles,
+// which Theos treats as -Werror. Each hop goes through a weak self.
 - (void)v44PerformEndLive {
     V44Log(@"performEndLive begin");
-    __block void (^tapRound)(int) = nil;
-    tapRound = ^(int attempt) {
+    if ([NSThread isMainThread]) {
+        [self v44EndLiveRound:0];
+    } else {
+        __weak V41Panel *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
-            V44BtnKind kind = V44BtnKindNone;
-            UIButton *b = V44FindEndButton(&kind);
-            if (!b) {
-                V44Log(@"attempt %d: no end-live button found", attempt);
-                if (attempt < 6) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{ tapRound(attempt + 1); });
-                } else {
-                    V44Log(@"FAILED: no 结束直播 button after 6 attempts — was a live actually running?");
-                }
-                return;
-            }
-            NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
-            V44Log(@"attempt %d: tap %@ (title=%@, cls=%@, window=%@)", attempt,
-                   (kind == V44BtnKindConfirm ? @"CONFIRM" : @"ENTRY"), t,
-                   NSStringFromClass([b class]),
-                   b.window ? NSStringFromClass([b.window class]) : @"?");
-            @try {
-                [b sendActionsForControlEvents:UIControlEventTouchUpInside];
-                V44Log(@"  tap sent OK");
-            } @catch (NSException *e) {
-                V44Log(@"  tap EXCEPTION: %@", e.reason ?: @"?");
-            }
-            // Keep tapping: entry -> dialog -> confirm. Stop after enough rounds.
-            if (attempt < 6) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    // If a confirm dialog is now showing, prioritise it.
-                    V44BtnKind k2 = V44BtnKindNone;
-                    UIButton *b2 = V44FindEndButton(&k2);
-                    if (b2 && k2 == V44BtnKindConfirm) {
-                        V44Log(@"  confirm dialog appeared, tapping confirm");
-                        @try { [b2 sendActionsForControlEvents:UIControlEventTouchUpInside]; }
-                        @catch (NSException *e) { V44Log(@"  confirm tap EXCEPTION: %@", e.reason ?: @"?"); }
-                    }
-                    tapRound(attempt + 1);
-                });
-            } else {
-                V44Log(@"done (6 attempts). Check the live screen / viewer end.");
-            }
+            [weakSelf v44EndLiveRound:0];
         });
-    };
-    tapRound(0);
+    }
+}
+
+- (void)v44EndLiveRound:(int)attempt {
+    V44BtnKind kind = V44BtnKindNone;
+    UIButton *b = V44FindEndButton(&kind);
+    if (!b) {
+        V44Log(@"attempt %d: no end-live button found", attempt);
+        if (attempt < 6) [self v44ScheduleRound:attempt + 1 after:0.5];
+        else V44Log(@"FAILED: no 结束直播 button after 6 attempts — was a live actually running?");
+        return;
+    }
+    NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+    V44Log(@"attempt %d: tap %@ (title=%@, cls=%@, window=%@)", attempt,
+           (kind == V44BtnKindConfirm ? @"CONFIRM" : @"ENTRY"), t,
+           NSStringFromClass([b class]),
+           b.window ? NSStringFromClass([b.window class]) : @"?");
+    @try {
+        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+        V44Log(@"  tap sent OK");
+    } @catch (NSException *e) {
+        V44Log(@"  tap EXCEPTION: %@", e.reason ?: @"?");
+    }
+    // Keep tapping: entry -> dialog -> confirm. Stop after enough rounds.
+    // V44FindEndButton already prefers the AWEMaskWindow confirm button, so
+    // the next round naturally taps it once the dialog appears.
+    if (attempt < 6) {
+        [self v44ScheduleRound:attempt + 1 after:0.6];
+    } else {
+        V44Log(@"done (6 attempts). Check the live screen / viewer end.");
+    }
+}
+
+- (void)v44ScheduleRound:(int)attempt after:(double)sec {
+    __weak V41Panel *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf v44EndLiveRound:attempt];
+    });
 }
 
 // 1s tick — fires the auto-stop exactly once when deadline is reached.
