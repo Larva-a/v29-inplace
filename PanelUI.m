@@ -329,25 +329,35 @@ static NSString *V45ButtonIdentity(UIButton *b) {
                                      UIControlEventPrimaryActionTriggered};
             for (int ei = 0; ei < 3; ei++) {
                 NSArray *as = [b actionsForTarget:t forControlEvent:evs[ei]];
-                for (NSString *a in as) if (a.length) [s appendFormat:@" %@", a];
+                // v46: include target CLASS name so the V41Panel self-exclusion
+                // actually works. v45 only wrote the selector, so "V41Panel"
+                // never appeared in identity and our own buttons got tapped.
+                for (NSString *a in as) if (a.length)
+                    [s appendFormat:@" %@.%@", NSStringFromClass([t class]), a];
             }
         }
     } @catch (NSException *e) {}
     return s;
 }
 
-// v45: true if the identity text looks like a "end the live stream" control.
+// v46: true if the identity text looks like a "end the live stream" control.
+// v45 pitfall: the bare keyword "下播" matched our OWN panel button
+// "定时下播:关 (点此设置)" -> tapping "测试下播" reopened the timer dialog.
+// v46: drop the bare "下播", and add the REAL entry action observed on the
+// live screen: IESLiveCloseFragment._clickCloseButton: (icon-only, tag 10001).
 static BOOL V45IsEndLive(NSString *identity) {
     if (!identity.length) return NO;
     NSString *low = [identity lowercaseString];
-    // Chinese
-    for (NSString *k in @[@"结束直播", @"结束直播", @"下播", @"关闭直播", @"结束直播"]) {
+    // Chinese — must be the full phrase; never the bare "下播".
+    for (NSString *k in @[@"结束直播", @"关闭直播", @"结束本次直播", @"结束本次直播"]) {
         if ([low rangeOfString:k].location != NSNotFound) return YES;
     }
-    // English selector names
-    for (NSString *k in @[@"endlive", @"endlive", @"close.live", @"finishlive",
-                          @"stoplive", @"endstream", @"close.room", @"liveroomend",
-                          @"endanchor", @"closelive", @"quitlive", @"stoplive"]) {
+    // English selector / class names. clickCloseButton is the live-screen X
+    // that opens the "结束直播" confirm dialog (from the v45 on-screen scan).
+    for (NSString *k in @[@"clickclose", @"iesliveclosefragment", @"endlive",
+                          @"close.live", @"finishlive", @"stoplive", @"endstream",
+                          @"close.room", @"liveroomend", @"endanchor", @"closelive",
+                          @"quitlive", @"liveclose"]) {
         if ([low rangeOfString:k].location != NSNotFound) return YES;
     }
     return NO;
