@@ -137,7 +137,7 @@ static int gScanViews = 0;
 static int gScanLines = 0;
 
 static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
-    if (!v || depth > 14 || gScanViews > 1500 || gScanLines > 260) return;
+    if (!v || depth > 16 || gScanViews > 2200 || gScanLines > 520) return;
     gScanViews++;
     NSString *cls = NSStringFromClass([v class]) ?: @"?";
     @try {
@@ -152,17 +152,29 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
             @try {
                 NSSet *tg = [b allTargets];
                 for (id t in tg) {
+                    // v45: dump actions for ALL control events, not just TouchUpInside
+                    // (icon buttons may wire other events).
                     NSArray *as = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
-                    if (as.count) {
-                        [acts appendFormat:@" [%@.%@]", NSStringFromClass([t class]),
+                    if (as.count)
+                        [acts appendFormat:@" [TU:%@.%@]", NSStringFromClass([t class]),
                          [as componentsJoinedByString:@","]];
+                    for (UIControlEvents ev in @[@(UIControlEventTouchDown),
+                                                 @(UIControlEventValueChanged)]) {
+                        NSArray *a2 = [b actionsForTarget:t forControlEvent:ev];
+                        if (a2.count)
+                            [acts appendFormat:@" [EV%lu:%@.%@]", (unsigned long)ev,
+                             NSStringFromClass([t class]), [a2 componentsJoinedByString:@","]];
                     }
                 }
             } @catch (NSException *e) { [acts appendString:@" (act-exc)"]; }
-            if (t0.length || t1.length || at.length || acc.length) {
-                line = [NSString stringWithFormat:@"BTN cls=%@ t='%@' hl='%@' attr='%@' acc='%@' acts=%@ frame=%@",
-                        cls, t0, t1, at, acc, acts, NSStringFromCGRect(v.frame)];
-            }
+            // v45: dump EVERY button — including icon-only ones with no title
+            // and no accessibilityLabel. The live 结束直播 entry is likely one.
+            UIImage *img = [b imageForState:UIControlStateNormal];
+            NSString *imgDesc = img ? [NSString stringWithFormat:@" img=%@(%.0fx%.0f)",
+                                        img.accessibilityIdentifier ?: @"?", img.size.width, img.size.height] : @"";
+            line = [NSString stringWithFormat:@"BTN cls=%@ t='%@' hl='%@' attr='%@' acc='%@' acts=%@ frame=%@ hid=%d alpha=%.2f tag=%ld%@",
+                    cls, t0, t1, at, acc, acts, NSStringFromCGRect(v.frame),
+                    v.hidden, v.alpha, (long)v.tag, imgDesc];
         } else if ([v isKindOfClass:[UILabel class]]) {
             NSString *txt = ((UILabel *)v).text ?: @"";
             if (txt.length) {
@@ -203,6 +215,36 @@ static void V44Log(NSString *fmt, ...) {
     while (ls.count > 160) [ls removeObjectAtIndex:0];
     NSString *out = [[ls componentsJoinedByString:@"\n"] stringByAppendingString:line];
     [out writeToFile:V44LogPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// v45: dump the full live view tree (all buttons incl. icon-only) to
+// downlink_scan.txt whenever end-live button lookup fails, so one test tap
+// gives us the data to pin the exact entry button.
+static void V44DumpViewTree(NSString *reason) {
+    NSMutableString *out = [NSMutableString stringWithFormat:
+        @"=== V45 AUTO SCAN (reason: %@) ===\n", reason];
+    gScanViews = 0; gScanLines = 0;
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSMutableArray *wins = [NSMutableArray array];
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *sc in app.connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]])
+                    [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
+            }
+        }
+        if (wins.count == 0) [wins addObjectsFromArray:app.windows];
+        [out appendFormat:@"windows=%lu\n", (unsigned long)wins.count];
+        for (UIView *w in wins) {
+            [out appendFormat:@"--- WINDOW cls=%@ ---\n", NSStringFromClass([w class])];
+            V41ScanView(w, 0, out);
+        }
+    } @catch (NSException *e) {
+        [out appendFormat:@"SCAN EXCEPTION: %@\n", e.reason ?: @"?"];
+    }
+    [out appendFormat:@"=== END views=%d lines=%d ===\n", gScanViews, gScanLines];
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/downlink_scan.txt"];
+    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 static NSString *V44StatePath(void) {
@@ -263,25 +305,76 @@ typedef NS_ENUM(NSInteger, V44BtnKind) {
     V44BtnKindConfirm,   // AWEUIButton in AWEMaskWindow titled exactly 结束直播
 };
 
+// v45: collect a button's "identity text" — title (all states), accessibility
+// label/value/hint, and every target-action selector name. Douyin's live-end
+// entry is often an icon-only button whose meaning lives in its action name
+// (e.g. endLiveButtonTapped:) rather than its title.
+static NSString *V45ButtonIdentity(UIButton *b) {
+    NSMutableString *s = [NSMutableString string];
+    @try {
+        for (UIControlState st in @[@(UIControlStateNormal), @(UIControlStateHighlighted),
+                                    @(UIControlStateSelected)]) {
+            NSString *t = [b titleForState:st];
+            if (t.length) [s appendFormat:@" %@", t];
+            NSString *at = [b attributedTitleForState:st].string;
+            if (at.length) [s appendFormat:@" %@", at];
+        }
+        if (b.accessibilityLabel.length) [s appendFormat:@" %@", b.accessibilityLabel];
+        if (b.accessibilityValue.length) [s appendFormat:@" %@", b.accessibilityValue];
+        if (b.accessibilityHint.length) [s appendFormat:@" %@", b.accessibilityHint];
+        for (id t in [b allTargets]) {
+            for (UIControlEvents ev in @[@(UIControlEventTouchUpInside),
+                                         @(UIControlEventTouchDown),
+                                         @(UIControlEventPrimaryActionTriggered)]) {
+                NSArray *as = [b actionsForTarget:t forControlEvent:ev];
+                for (NSString *a in as) if (a.length) [s appendFormat:@" %@", a];
+            }
+        }
+    } @catch (NSException *e) {}
+    return s;
+}
+
+// v45: true if the identity text looks like a "end the live stream" control.
+static BOOL V45IsEndLive(NSString *identity) {
+    if (!identity.length) return NO;
+    NSString *low = [identity lowercaseString];
+    // Chinese
+    for (NSString *k in @[@"结束直播", @"结束直播", @"下播", @"关闭直播", @"结束直播"]) {
+        if ([low rangeOfString:k].location != NSNotFound) return YES;
+    }
+    // English selector names
+    for (NSString *k in @[@"endlive", @"endlive", @"close.live", @"finishlive",
+                          @"stoplive", @"endstream", @"close.room", @"liveroomend",
+                          @"endanchor", @"closelive", @"quitlive", @"stoplive"]) {
+        if ([low rangeOfString:k].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
 // Find the next button to tap. Prefer the confirm dialog button when present;
 // otherwise fall back to any "结束直播" entry button on the live screen.
 static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     NSMutableArray *btns = [NSMutableArray array];
     for (UIWindow *w in V44Windows()) V44CollectButtons(w, btns, 0);
+    // v45: keep an icon-only fallback (matched by action name), but never
+    // tap our own panel buttons (they all target V41Panel).
     UIButton *fallback = nil;
     for (UIButton *b in btns) {
         NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
         NSString *acc = b.accessibilityLabel ?: @"";
         NSString *cls = NSStringFromClass([b class]) ?: @"";
         NSString *wcls = b.window ? NSStringFromClass([b.window class]) : @"";
+        // never touch our own panel
+        NSString *identity = V45ButtonIdentity(b);
+        if ([identity rangeOfString:@"V41Panel"].location != NSNotFound) continue;
         BOOL titled = ([t isEqualToString:@"结束直播"] || [acc isEqualToString:@"结束直播"]);
-        if (!titled) continue;
-        // The confirmation dialog button: AWEUIButton inside AWEMaskWindow.
-        if ([cls isEqualToString:@"AWEUIButton"] && [wcls isEqualToString:@"AWEMaskWindow"]) {
+        // Confirm dialog: AWEUIButton inside AWEMaskWindow.
+        if (titled && [cls isEqualToString:@"AWEUIButton"] && [wcls isEqualToString:@"AWEMaskWindow"]) {
             if (kindOut) *kindOut = V44BtnKindConfirm;
             return b;
         }
-        if (!fallback) fallback = b;
+        // v45: entry button by title/action keywords (covers icon-only buttons).
+        if (!fallback && (titled || V45IsEndLive(identity))) fallback = b;
     }
     if (fallback) {
         if (kindOut) *kindOut = V44BtnKindEntry;
@@ -375,7 +468,7 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
         return;
     }
 
-    CGFloat W = 326.0, H = 398.0;   // v43a: +40 for UI scanner button row
+    CGFloat W = 326.0, H = 438.0;   // v45: +40 for manual scan button row
     CGRect screen = sc.coordinateSpace.bounds;
     _win = [[UIWindow alloc] initWithWindowScene:sc];
     _win.frame = CGRectMake(CGRectGetWidth(screen) - W - 8, 96, W, H);
@@ -521,6 +614,13 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     UIButton *test = [self button:@"测试下播" frame:CGRectMake(x+206, y, 100, 32) tag:0 action:@selector(onTestEndLive:)];
     test.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     test.backgroundColor = [UIColor colorWithRed:0.35 green:0.35 blue:0.40 alpha:1.0];
+
+    // v45: manual scan button — dumps ALL on-screen buttons (incl. icon-only)
+    // to Documents/downlink_scan.txt so we can pin the exact end-live entry.
+    y += 40;
+    UIButton *scan = [self button:@"扫描按钮(诊断)" frame:CGRectMake(x, y, 306, 32) tag:0 action:@selector(onScan:)];
+    scan.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    scan.backgroundColor = [UIColor colorWithRed:0.55 green:0.20 blue:0.65 alpha:1.0];
 }
 
 - (void)refresh {
@@ -762,6 +862,10 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     UIButton *b = V44FindEndButton(&kind);
     if (!b) {
         V44Log(@"attempt %d: no end-live button found", attempt);
+        if (attempt == 0) {
+            V44DumpViewTree(@"no end-live button on attempt 0");
+            V44Log(@"view tree dumped -> Documents/downlink_scan.txt");
+        }
         if (attempt < 6) [self v44ScheduleRound:attempt + 1 after:0.5];
         else V44Log(@"FAILED: no 结束直播 button after 6 attempts — was a live actually running?");
         return;
@@ -951,7 +1055,7 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     [b setTitle:@"已扫描✓" forState:UIControlStateNormal];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [b setTitle:@"扫描下播按钮" forState:UIControlStateNormal];
+        [b setTitle:@"扫描按钮(诊断)" forState:UIControlStateNormal];
     });
 }
 
@@ -1008,7 +1112,7 @@ static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
     [b removeFromSuperview];
     _collapsed = NO;
     CGRect f = _win.frame;
-    f.size = CGSizeMake(326, 398);   // v43a: taller for UI scanner button row
+    f.size = CGSizeMake(326, 438);   // v45: taller for manual scan button row
     if (f.origin.x + 326 > CGRectGetWidth(_win.windowScene.coordinateSpace.bounds)) {
         f.origin.x = CGRectGetWidth(_win.windowScene.coordinateSpace.bounds) - 326 - 8;
     }
