@@ -158,8 +158,9 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
                     if (as.count)
                         [acts appendFormat:@" [TU:%@.%@]", NSStringFromClass([t class]),
                          [as componentsJoinedByString:@","]];
-                    for (UIControlEvents ev in @[@(UIControlEventTouchDown),
-                                                 @(UIControlEventValueChanged)]) {
+                    UIControlEvents evs[] = {UIControlEventTouchDown, UIControlEventValueChanged};
+                    for (int ei = 0; ei < 2; ei++) {
+                        UIControlEvents ev = evs[ei];
                         NSArray *a2 = [b actionsForTarget:t forControlEvent:ev];
                         if (a2.count)
                             [acts appendFormat:@" [EV%lu:%@.%@]", (unsigned long)ev,
@@ -312,8 +313,9 @@ typedef NS_ENUM(NSInteger, V44BtnKind) {
 static NSString *V45ButtonIdentity(UIButton *b) {
     NSMutableString *s = [NSMutableString string];
     @try {
-        for (UIControlState st in @[@(UIControlStateNormal), @(UIControlStateHighlighted),
-                                    @(UIControlStateSelected)]) {
+        UIControlState states[] = {UIControlStateNormal, UIControlStateHighlighted, UIControlStateSelected};
+        for (int si = 0; si < 3; si++) {
+            UIControlState st = states[si];
             NSString *t = [b titleForState:st];
             if (t.length) [s appendFormat:@" %@", t];
             NSString *at = [b attributedTitleForState:st].string;
@@ -323,10 +325,10 @@ static NSString *V45ButtonIdentity(UIButton *b) {
         if (b.accessibilityValue.length) [s appendFormat:@" %@", b.accessibilityValue];
         if (b.accessibilityHint.length) [s appendFormat:@" %@", b.accessibilityHint];
         for (id t in [b allTargets]) {
-            for (UIControlEvents ev in @[@(UIControlEventTouchUpInside),
-                                         @(UIControlEventTouchDown),
-                                         @(UIControlEventPrimaryActionTriggered)]) {
-                NSArray *as = [b actionsForTarget:t forControlEvent:ev];
+            UIControlEvents evs[] = {UIControlEventTouchUpInside, UIControlEventTouchDown,
+                                     UIControlEventPrimaryActionTriggered};
+            for (int ei = 0; ei < 3; ei++) {
+                NSArray *as = [b actionsForTarget:t forControlEvent:evs[ei]];
                 for (NSString *a in as) if (a.length) [s appendFormat:@" %@", a];
             }
         }
