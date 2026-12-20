@@ -17,6 +17,7 @@
 #import "V41Core.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <stdarg.h>
 
 // ---- shared state (main thread writes, capture threads read) ----
 static volatile int g_mode        = 1;   // 1 = OBS replace, 0 = real camera
@@ -28,6 +29,15 @@ static volatile int g_mirror  = 0;   // 0 off / 1 on (visual state)
 static volatile int g_noise   = 0;   // anti-detect sliders (visual state)
 static volatile int g_jitter  = 5;
 static volatile int g_abnoise = 0;   // v42u: injection dither disabled (was 3 = audible hiss)
+
+// ---- v44: auto-stop timer (really end the live stream) ----
+// mode: 0 off, 1 countdown N minutes, 2 fixed wall-clock HH:MM
+static volatile int   gAutoStopMode    = 0;   // read/written on main thread only
+static volatile int   gAutoStopMinutes = 30;  // countdown minutes (mode 1)
+static volatile int   gAutoStopHour    = 0;   // fixed time (mode 2)
+static volatile int   gAutoStopMin     = 0;
+static NSDate        *gAutoStopDeadline = nil; // absolute fire date, nil = no timer
+static BOOL           gAutoStopFired    = NO;  // one-shot guard
 
 static void V41SaveState(void);   // forward decl (used by V41SetAudioPolicy)
 
@@ -171,6 +181,116 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
     }
 }
 
+// ---------------- v44: auto-stop helpers ----------------
+// The end-live confirmation dialog lives in AWEMaskWindow as an AWEUIButton
+// titled "结束直播"; its TouchUpInside block performs the real stream end.
+// These helpers ONLY read the live view tree and send a normal UIKit touch
+// event — no private class enumeration, no swizzling (v33/v34 crashed on that).
+static NSString *V44LogPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/autostop_v44.txt"];
+}
+
+static void V44Log(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss";
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+    NSString *old = [NSString stringWithContentsOfFile:V44LogPath()
+                                             encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    NSMutableArray *ls = [[old componentsSeparatedByString:@"\n"] mutableCopy];
+    while (ls.count > 160) [ls removeObjectAtIndex:0];
+    NSString *out = [[ls componentsJoinedByString:@"\n"] stringByAppendingString:line];
+    [out writeToFile:V44LogPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static NSString *V44StatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/v44_autostop.txt"];
+}
+
+// format: "mode minutes hour min epoch"  (epoch=0 means no active timer)
+static void V44SaveState(void) {
+    NSTimeInterval epoch = gAutoStopDeadline ? [gAutoStopDeadline timeIntervalSince1970] : 0;
+    NSString *s = [NSString stringWithFormat:@"%d %d %d %d %.0f",
+                   gAutoStopMode, gAutoStopMinutes, gAutoStopHour, gAutoStopMin, epoch];
+    [s writeToFile:V44StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void V44LoadState(void) {
+    NSString *s = [NSString stringWithContentsOfFile:V44StatePath()
+                                            encoding:NSUTF8StringEncoding error:nil];
+    NSArray *p = [s componentsSeparatedByString:@" "];
+    if (p.count < 5) return;
+    gAutoStopMode    = [p[0] intValue];
+    gAutoStopMinutes = [p[1] intValue];
+    gAutoStopHour    = [p[2] intValue];
+    gAutoStopMin     = [p[3] intValue];
+    double epoch = [p[4] doubleValue];
+    if (gAutoStopMode < 0 || gAutoStopMode > 2) gAutoStopMode = 0;
+    if (gAutoStopMinutes < 1) gAutoStopMinutes = 30;
+    if (epoch > 0 && [[NSDate date] timeIntervalSince1970] < epoch) {
+        gAutoStopDeadline = [NSDate dateWithTimeIntervalSince1970:epoch];
+    } else {
+        gAutoStopDeadline = nil;   // expired while app was closed
+    }
+}
+
+static NSArray *V44Windows(void) {
+    NSMutableArray *wins = [NSMutableArray array];
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *sc in app.connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]])
+                    [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
+            }
+        }
+        if (wins.count == 0) [wins addObjectsFromArray:app.windows];
+    } @catch (NSException *e) {}
+    return wins;
+}
+
+static void V44CollectButtons(UIView *v, NSMutableArray *out, int depth) {
+    if (!v || depth > 16 || out.count > 600) return;
+    if ([v isKindOfClass:[UIButton class]]) [out addObject:v];
+    for (UIView *s in (v.subviews ?: @[])) V44CollectButtons(s, out, depth + 1);
+}
+
+typedef NS_ENUM(NSInteger, V44BtnKind) {
+    V44BtnKindNone = 0,
+    V44BtnKindEntry,     // any button offering "结束直播" (opens the dialog)
+    V44BtnKindConfirm,   // AWEUIButton in AWEMaskWindow titled exactly 结束直播
+};
+
+// Find the next button to tap. Prefer the confirm dialog button when present;
+// otherwise fall back to any "结束直播" entry button on the live screen.
+static UIButton *V44FindEndButton(V44BtnKind *kindOut) {
+    NSMutableArray *btns = [NSMutableArray array];
+    for (UIWindow *w in V44Windows()) V44CollectButtons(w, btns, 0);
+    UIButton *fallback = nil;
+    for (UIButton *b in btns) {
+        NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+        NSString *acc = b.accessibilityLabel ?: @"";
+        NSString *cls = NSStringFromClass([b class]) ?: @"";
+        NSString *wcls = b.window ? NSStringFromClass([b.window class]) : @"";
+        BOOL titled = ([t isEqualToString:@"结束直播"] || [acc isEqualToString:@"结束直播"]);
+        if (!titled) continue;
+        // The confirmation dialog button: AWEUIButton inside AWEMaskWindow.
+        if ([cls isEqualToString:@"AWEUIButton"] && [wcls isEqualToString:@"AWEMaskWindow"]) {
+            if (kindOut) *kindOut = V44BtnKindConfirm;
+            return b;
+        }
+        if (!fallback) fallback = b;
+    }
+    if (fallback) {
+        if (kindOut) *kindOut = V44BtnKindEntry;
+        return fallback;
+    }
+    if (kindOut) *kindOut = V44BtnKindNone;
+    return nil;
+}
+
 // ---------------- panel ----------------
 @interface V41Panel : NSObject
 + (instancetype)shared;
@@ -197,6 +317,8 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
     UILabel    *_abVal;
     UILabel    *_avVal;
     NSTimer    *_timer;
+    NSTimer    *_autoStopTimer;   // v44: 1s tick for auto-stop countdown
+    UIButton   *_autoStopBtn;     // v44: shows timer state, tap to configure
     BOOL        _collapsed;
     CGPoint     _panStart;
 }
@@ -210,7 +332,7 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
 
 - (instancetype)init {
     self = [super init];
-    if (self) V41LoadState();
+    if (self) { V41LoadState(); V44LoadState(); }
     return self;
 }
 
@@ -219,6 +341,16 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_innerRecord) [[AudioMonitor sharedMonitor] start];
         [self tryBuild];
+        // v44: auto-stop tick runs independently of the panel UI (works even
+        // when the panel is collapsed and the 1s refresh timer is suppressed).
+        if (!self->_autoStopTimer) {
+            self->_autoStopTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                 target:self
+                                               selector:@selector(v44Tick)
+                                               userInfo:nil
+                                                repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:self->_autoStopTimer forMode:NSRunLoopCommonModes];
+        }
     });
 }
 
@@ -380,10 +512,15 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
     UIButton *reset = [self button:@"恢复默认" frame:CGRectMake(x+160, y, 156, 32) tag:0 action:@selector(onReset:)];
     reset.backgroundColor = [UIColor darkGrayColor];
 
-    // v43a: diagnostic button — dumps on-screen buttons to the scan log.
+    // v44: auto-stop timer button — tap to configure countdown / fixed time.
     y += 40;
-    UIButton *scan = [self button:@"扫描下播按钮" frame:CGRectMake(x, y, 306, 32) tag:0 action:@selector(onScan:)];
-    scan.backgroundColor = [UIColor colorWithRed:0.55 green:0.20 blue:0.65 alpha:1.0];
+    _autoStopBtn = [self button:@"定时下播:关 (点此设置)" frame:CGRectMake(x, y, 200, 32) tag:0 action:@selector(onAutoStop:)];
+    _autoStopBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    _autoStopBtn.backgroundColor = [UIColor colorWithRed:0.60 green:0.15 blue:0.15 alpha:1.0];
+    // v44: manual test button — verifies the end-live button can be triggered.
+    UIButton *test = [self button:@"测试下播" frame:CGRectMake(x+206, y, 100, 32) tag:0 action:@selector(onTestEndLive:)];
+    test.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    test.backgroundColor = [UIColor colorWithRed:0.35 green:0.35 blue:0.40 alpha:1.0];
 }
 
 - (void)refresh {
@@ -432,6 +569,25 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
     _status.text = [NSString stringWithFormat:@"%@:%@  画面:%@  声音:%@  内录:%@\n视频帧:%d  音频帧:%d  (每秒刷新)",
                     srcName, conn, (g_mode ? @"OBS" : @"真实"), (V41ShouldInjectAudio() ? @"OBS" : @"真实"),
                     (g_innerRecord ? @"开(不外放)" : @"关(外放)"), vf, af];
+    [self v44RefreshButton];
+}
+
+// v44: reflect the auto-stop countdown on the button.
+- (void)v44RefreshButton {
+    if (!_autoStopBtn) return;
+    if (gAutoStopMode == 0 || !gAutoStopDeadline) {
+        [_autoStopBtn setTitle:@"定时下播:关 (点此设置)" forState:UIControlStateNormal];
+        _autoStopBtn.backgroundColor = [UIColor colorWithRed:0.60 green:0.15 blue:0.15 alpha:1.0];
+        return;
+    }
+    NSTimeInterval left = [gAutoStopDeadline timeIntervalSinceDate:[NSDate date]];
+    if (left < 0) left = 0;
+    int total = (int)left;
+    int hh = total / 3600, mm = (total % 3600) / 60, ss = total % 60;
+    NSString *mode = (gAutoStopMode == 1) ? @"倒计时" : @"定点";
+    [_autoStopBtn setTitle:[NSString stringWithFormat:@"下播 %@ %02d:%02d:%02d (点此取消)", mode, hh, mm, ss]
+                  forState:UIControlStateNormal];
+    _autoStopBtn.backgroundColor = [UIColor colorWithRed:0.05 green:0.55 blue:0.30 alpha:1.0];
 }
 
 #pragma mark - actions
@@ -579,6 +735,184 @@ static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
 
 - (void)onStatus:(UIButton *)b {
     [self refresh];
+}
+
+#pragma mark - v44 auto-stop
+
+// Tap the end-live button(s). Sequence: find any "结束直播" entry and tap it
+// (opens the confirm dialog), then find the AWEUIButton confirm in AWEMaskWindow
+// and tap it. Retries a few times because the dialog appears asynchronously.
+- (void)v44PerformEndLive {
+    V44Log(@"performEndLive begin");
+    __block void (^tapRound)(int) = nil;
+    tapRound = ^(int attempt) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            V44BtnKind kind = V44BtnKindNone;
+            UIButton *b = V44FindEndButton(&kind);
+            if (!b) {
+                V44Log(@"attempt %d: no end-live button found", attempt);
+                if (attempt < 6) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{ tapRound(attempt + 1); });
+                } else {
+                    V44Log(@"FAILED: no 结束直播 button after 6 attempts — was a live actually running?");
+                }
+                return;
+            }
+            NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+            V44Log(@"attempt %d: tap %@ (title=%@, cls=%@, window=%@)", attempt,
+                   (kind == V44BtnKindConfirm ? @"CONFIRM" : @"ENTRY"), t,
+                   NSStringFromClass([b class]),
+                   b.window ? NSStringFromClass([b.window class]) : @"?");
+            @try {
+                [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                V44Log(@"  tap sent OK");
+            } @catch (NSException *e) {
+                V44Log(@"  tap EXCEPTION: %@", e.reason ?: @"?");
+            }
+            // Keep tapping: entry -> dialog -> confirm. Stop after enough rounds.
+            if (attempt < 6) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    // If a confirm dialog is now showing, prioritise it.
+                    V44BtnKind k2 = V44BtnKindNone;
+                    UIButton *b2 = V44FindEndButton(&k2);
+                    if (b2 && k2 == V44BtnKindConfirm) {
+                        V44Log(@"  confirm dialog appeared, tapping confirm");
+                        @try { [b2 sendActionsForControlEvents:UIControlEventTouchUpInside]; }
+                        @catch (NSException *e) { V44Log(@"  confirm tap EXCEPTION: %@", e.reason ?: @"?"); }
+                    }
+                    tapRound(attempt + 1);
+                });
+            } else {
+                V44Log(@"done (6 attempts). Check the live screen / viewer end.");
+            }
+        });
+    };
+    tapRound(0);
+}
+
+// 1s tick — fires the auto-stop exactly once when deadline is reached.
+- (void)v44Tick {
+    if (gAutoStopMode == 0 || !gAutoStopDeadline || gAutoStopFired) return;
+    NSDate *now = [NSDate date];
+    if ([now timeIntervalSinceDate:gAutoStopDeadline] >= 0) {
+        gAutoStopFired = YES;
+        V44Log(@"deadline reached (mode=%d). Ending live now.", gAutoStopMode);
+        // one-shot: clear the pending timer state so it won't refire.
+        gAutoStopMode = 0;
+        gAutoStopDeadline = nil;
+        V44SaveState();
+        [self v44RefreshButton];
+        [self v44PerformEndLive];
+    }
+}
+
+// Configure dialog for auto-stop.
+- (void)onAutoStop:(UIButton *)b {
+    // If a timer is active, tapping cancels it (with confirmation).
+    if (gAutoStopMode != 0 && gAutoStopDeadline) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"定时下播已开启"
+            message:[NSString stringWithFormat:@"当前设置：%@\n剩余时间见按钮。是否关闭定时？",
+                     (gAutoStopMode == 1)
+                       ? [NSString stringWithFormat:@"%d 分钟后结束", gAutoStopMinutes]
+                       : [NSString stringWithFormat:@"每天 %02d:%02d 结束", gAutoStopHour, gAutoStopMin]]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"保留" style:UIAlertActionStyleCancel handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭定时" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            gAutoStopMode = 0; gAutoStopDeadline = nil; gAutoStopFired = NO;
+            V44SaveState(); V44Log(@"timer cancelled by user"); [self v44RefreshButton];
+        }]];
+        [_win.rootViewController presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"定时下播（真正结束直播）"
+        message:@"选择定时方式。到点后会自动点击抖音的『结束直播』并确认下播。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak V41Panel *weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"输入分钟数（如 30）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf v44PromptMinutes];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"定点时间（如 23:30）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf v44PromptClock];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [_win.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)v44PromptMinutes {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"倒计时下播"
+        message:@"输入多少分钟后结束直播（1-720）"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"30"; tf.keyboardType = UIKeyboardTypeNumberPad; tf.text = @"30";
+    }];
+    __weak V41Panel *weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"开始" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        int m = [ac.textFields.firstObject.text intValue];
+        if (m < 1 || m > 720) {
+            [weakSelf v44Alert:@"请输入 1-720 之间的分钟数"];
+            return;
+        }
+        gAutoStopMode = 1; gAutoStopMinutes = m; gAutoStopFired = NO;
+        gAutoStopDeadline = [NSDate dateWithTimeIntervalSinceNow:m * 60.0];
+        V44SaveState();
+        V44Log(@"timer set: %d minutes -> %@", m, gAutoStopDeadline);
+        [weakSelf v44RefreshButton];
+    }]];
+    [_win.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)v44PromptClock {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"定点下播"
+        message:@"输入 24 小时制时间，如 23:30。到点后自动结束直播。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"23:30"; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    __weak V41Panel *weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"开始" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *s = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSArray *parts = [s componentsSeparatedByString:@":"];
+        if (parts.count != 2 || [parts[0] intValue] < 0 || [parts[0] intValue] > 23 ||
+            [parts[1] intValue] < 0 || [parts[1] intValue] > 59 ||
+            ![s isEqualToString:[NSString stringWithFormat:@"%02d:%02d", [parts[0] intValue], [parts[1] intValue]]]) {
+            [weakSelf v44Alert:@"格式不对，请输入 24 小时制如 23:30"];
+            return;
+        }
+        int hh = [parts[0] intValue], mi = [parts[1] intValue];
+        // next occurrence of hh:mi
+        NSCalendar *cal = [NSCalendar currentCalendar];
+        NSDateComponents *c = [cal components:(NSCalendarUnitYear|NSCalendarUnitMonth|NSCalendarUnitDay|NSCalendarUnitHour|NSCalendarUnitMinute)
+                                    fromDate:[NSDate date]];
+        c.hour = hh; c.minute = mi; c.second = 0;
+        NSDate *target = [cal dateFromComponents:c];
+        if ([target timeIntervalSinceDate:[NSDate date]] <= 0) {
+            target = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:target options:0];
+        }
+        gAutoStopMode = 2; gAutoStopHour = hh; gAutoStopMin = mi; gAutoStopFired = NO;
+        gAutoStopDeadline = target;
+        V44SaveState();
+        V44Log(@"timer set: clock %02d:%02d -> %@", hh, mi, target);
+        [weakSelf v44RefreshButton];
+    }]];
+    [_win.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)v44Alert:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"输入有误"
+        message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [_win.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onTestEndLive:(UIButton *)b {
+    V44Log(@"MANUAL TEST tap");
+    [self v44PerformEndLive];
 }
 
 // v43a: dump on-screen buttons/labels to Documents/downlink_scan.txt AND the
