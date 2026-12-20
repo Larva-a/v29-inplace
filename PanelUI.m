@@ -118,6 +118,59 @@ static void V41SaveState(void) {
     [s writeToFile:V41StatePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
+// ---------------- v43a: UI scanner (diagnostic only) ----------------
+// Walks the LIVE view tree of every on-screen window and dumps UIButton /
+// UILabel info. It deliberately does NOT call objc_getClassList (that global
+// class enumeration crashed v33/v34). Reads only public UIView/UIControl
+// properties; no method swizzling, no side effects.
+static int gScanViews = 0;
+static int gScanLines = 0;
+
+static void V41ScanView(UIView *v, int depth, NSMutableString *out) {
+    if (!v || depth > 14 || gScanViews > 1500 || gScanLines > 260) return;
+    gScanViews++;
+    NSString *cls = NSStringFromClass([v class]) ?: @"?";
+    @try {
+        NSString *acc = v.accessibilityLabel ?: @"";
+        NSString *line = nil;
+        if ([v isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)v;
+            NSString *t0 = [b titleForState:UIControlStateNormal] ?: @"";
+            NSString *t1 = [b titleForState:UIControlStateHighlighted] ?: @"";
+            NSString *at = [b attributedTitleForState:UIControlStateNormal].string ?: @"";
+            NSMutableString *acts = [NSMutableString string];
+            @try {
+                NSSet *tg = [b allTargets];
+                for (id t in tg) {
+                    NSArray *as = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
+                    if (as.count) {
+                        [acts appendFormat:@" [%@.%@]", NSStringFromClass([t class]),
+                         [as componentsJoinedByString:@","]];
+                    }
+                }
+            } @catch (NSException *e) { [acts appendString:@" (act-exc)"]; }
+            if (t0.length || t1.length || at.length || acc.length) {
+                line = [NSString stringWithFormat:@"BTN cls=%@ t='%@' hl='%@' attr='%@' acc='%@' acts=%@ frame=%@",
+                        cls, t0, t1, at, acc, acts, NSStringFromCGRect(v.frame)];
+            }
+        } else if ([v isKindOfClass:[UILabel class]]) {
+            NSString *txt = ((UILabel *)v).text ?: @"";
+            if (txt.length) {
+                line = [NSString stringWithFormat:@"LBL cls=%@ text='%@' acc='%@' frame=%@",
+                        cls, txt, acc, NSStringFromCGRect(v.frame)];
+            }
+        }
+        if (line) { [out appendFormat:@"%@\n", line]; gScanLines++; }
+        NSArray *subs = v.subviews ?: @[];
+        for (UIView *sub in subs) V41ScanView(sub, depth + 1, out);
+    } @catch (NSException *e) {
+        if (gScanLines < 260) {
+            [out appendFormat:@"EXC cls=%@ %@\n", cls, e.reason ?: @"?"];
+            gScanLines++;
+        }
+    }
+}
+
 // ---------------- panel ----------------
 @interface V41Panel : NSObject
 + (instancetype)shared;
@@ -190,7 +243,7 @@ static void V41SaveState(void) {
         return;
     }
 
-    CGFloat W = 326.0, H = 358.0;   // v42ap: +36 for A/V alignment slider row
+    CGFloat W = 326.0, H = 398.0;   // v43a: +40 for UI scanner button row
     CGRect screen = sc.coordinateSpace.bounds;
     _win = [[UIWindow alloc] initWithWindowScene:sc];
     _win.frame = CGRectMake(CGRectGetWidth(screen) - W - 8, 96, W, H);
@@ -326,6 +379,11 @@ static void V41SaveState(void) {
     copy.backgroundColor = [UIColor colorWithRed:0.15 green:0.55 blue:0.85 alpha:1.0];
     UIButton *reset = [self button:@"恢复默认" frame:CGRectMake(x+160, y, 156, 32) tag:0 action:@selector(onReset:)];
     reset.backgroundColor = [UIColor darkGrayColor];
+
+    // v43a: diagnostic button — dumps on-screen buttons to the scan log.
+    y += 40;
+    UIButton *scan = [self button:@"扫描下播按钮" frame:CGRectMake(x, y, 306, 32) tag:0 action:@selector(onScan:)];
+    scan.backgroundColor = [UIColor colorWithRed:0.55 green:0.20 blue:0.65 alpha:1.0];
 }
 
 - (void)refresh {
@@ -523,8 +581,46 @@ static void V41SaveState(void) {
     [self refresh];
 }
 
+// v43a: dump on-screen buttons/labels to Documents/downlink_scan.txt AND the
+// clipboard, so the user can paste it straight to us. Read-only view-tree walk.
+- (void)onScan:(UIButton *)b {
+    NSMutableString *out = [NSMutableString stringWithString:
+        @"=== V43a UI SCAN (live screen) ===\n"];
+    gScanViews = 0; gScanLines = 0;
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSMutableArray *wins = [NSMutableArray array];
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *sc in app.connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]]) {
+                    [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
+                }
+            }
+        }
+        if (wins.count == 0) [wins addObjectsFromArray:app.windows];
+        [out appendFormat:@"windows=%lu\n", (unsigned long)wins.count];
+        for (UIView *w in wins) {
+            [out appendFormat:@"--- WINDOW cls=%@ ---\n", NSStringFromClass([w class])];
+            V41ScanView(w, 0, out);
+        }
+    } @catch (NSException *e) {
+        [out appendFormat:@"SCAN EXCEPTION: %@\n", e.reason ?: @"?"];
+    }
+    [out appendFormat:@"=== END views=%d lines=%d ===\n", gScanViews, gScanLines];
+
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/downlink_scan.txt"];
+    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [UIPasteboard generalPasteboard].string = out;
+    [b setTitle:@"已扫描✓" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [b setTitle:@"扫描下播按钮" forState:UIControlStateNormal];
+    });
+}
+
 - (void)onCopy:(UIButton *)b {
-    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/aweme_v29.txt"];
+    // v43a: was aweme_v29.txt (stale) — real log is aweme_v41.txt.
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/aweme_v41.txt"];
     NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     [UIPasteboard generalPasteboard].string = (log.length > 0) ? log : @"(empty log)";
     [b setTitle:@"已复制✓" forState:UIControlStateNormal];
@@ -575,7 +671,7 @@ static void V41SaveState(void) {
     [b removeFromSuperview];
     _collapsed = NO;
     CGRect f = _win.frame;
-    f.size = CGSizeMake(326, 358);   // v42ap: taller for A/V slider row
+    f.size = CGSizeMake(326, 398);   // v43a: taller for UI scanner button row
     if (f.origin.x + 326 > CGRectGetWidth(_win.windowScene.coordinateSpace.bounds)) {
         f.origin.x = CGRectGetWidth(_win.windowScene.coordinateSpace.bounds) - 326 - 8;
     }
