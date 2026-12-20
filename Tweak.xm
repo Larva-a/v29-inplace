@@ -371,7 +371,7 @@ static void InstallHooks(void) {
         // v42aq: freeze-frame fallback — on RTSP reconnect / queue drain,
         // re-present the last good OBS frame instead of leaking the real
         // camera. Panel A/V slider (v42ap) and WeChat 1200ms default retained.
-        V41Log("AUDIO MODE v42as audioUnitAllPlatform=1 multiAudioDelegate=1 freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
+        V41Log("AUDIO MODE v43a-diag uiScan=1 autoStop=0 audioUnitAllPlatform=1 multiAudioDelegate=1 freeze-frame=1 autoAlign=1 videoHold=%d audioCut=%d (WeChat default 1200ms/13f) file=%s\n",
                (!pure && !audioAB) ? 1 : 0,
                audioAB ? 1 : 0, [pf UTF8String]);
     }
